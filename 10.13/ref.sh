@@ -5,8 +5,9 @@
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-prepare cards
+prepare cards "$@"
+set -- "${ENTRY_ARGS[@]}"
 echo "召回参考缓存"
 printf '  数据目录：%s\n' "${DATA_ROOT}"
 echo
-( cd "${COPY}" && tools/exp.sh ref "$@" )
+project_exp ref "${EXPLICIT_PATH_ARGS[@]}" "$@"

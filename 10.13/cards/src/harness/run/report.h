@@ -2,8 +2,7 @@
  * report.h -- what fr_search prints and writes once the search is over: the per-query and
  * per-shard latency dumps, the [Result] summary line, and the CPU-recall check.
  *
- * Each of these is a no-op when the flag that asks for it is unset, so main() calls them
- * unconditionally.
+ * CPU ground truth is optional; result ID validation always runs. main() propagates failures.
  */
 #pragma once
 
@@ -25,8 +24,8 @@ void DumpShardLatencies(const std::vector<std::vector<double>>& shardMs, const s
 void PrintLatencySummary(std::vector<double>& latencies, double wallMs, size_t bs);
 
 // --recall_queries / --recall_ref_file: brute-force ground truth vs what the engine returned.
-// Diagnostic only -- a failure here is reported, never fatal.
-void CheckRecall(const std::vector<std::vector<float>>& queries, const FilterSet& filters, bool haveFilters,
+// Validate IDs for every query; requested CPU verification fails on invalid results or low recall.
+bool CheckRecall(const std::vector<std::vector<float>>& queries, const FilterSet& filters, bool haveFilters,
                  const std::vector<uint32_t>& topks, const std::vector<std::vector<int64_t>>& resultDocIds,
                  uint64_t docNum, size_t nq);
 

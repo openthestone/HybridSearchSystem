@@ -7,11 +7,16 @@ _last_cmd=""
 trap '_last_cmd=${BASH_COMMAND}' DEBUG
 _on_exit() {
     local rc=$?
+    if [[ -n "${NPU_LOAD_PID:-}" ]]; then
+        npu_load_stop || rc=1
+    fi
+    [[ -z "${NPU_UTIL_PID:-}" ]] || kill "${NPU_UTIL_PID}" 2>/dev/null || true
     [[ ${rc} -eq 0 ]] && return 0
     echo "" >&2
     echo "[FATAL] run.sh aborted: exit ${rc} at line ${BASH_LINENO[0]}" >&2
     echo "        last command: ${_last_cmd}" >&2
     echo "        (re-run with DEBUG=1 for stage checkpoints, DEBUG=2 for a full trace)" >&2
+    exit "${rc}"
 }
 trap _on_exit EXIT
 
@@ -50,8 +55,6 @@ if [[ -z "${CANN}" ]]; then
 fi
 
 DATASET_FILE="${DATASET_FILE:-${ROOT_DIR}/dataset.bin}"
-TAG_MAP_FILE="${TAG_MAP_FILE:-${ROOT_DIR}/tag_map.bin}"
-QUERYDATA_FILE="${QUERYDATA_FILE:-${ROOT_DIR}/QueryData_10000.txt}"
 
 # Defined before WORK_DIR so the default work/result dirs can be tagged with them: each
 # (segment, density) combo gets its own index dir.
@@ -83,35 +86,6 @@ PROTOC="${PROTOC:-}"
 ABSL_LIBRARY_DIR="${ABSL_LIBRARY_DIR:-}"
 EXTRA_LD_LIBRARY_PATH="${EXTRA_LD_LIBRARY_PATH:-}"
 
-RAPIDJSON_INCLUDE_DIR="${RAPIDJSON_INCLUDE_DIR:-}"
-if [[ -z "${RAPIDJSON_INCLUDE_DIR}" ]]; then
-    for candidate in \
-        "${ROOT_DIR}/rapidjson/include" \
-        "${ROOT_DIR}/rapidjson-1.1.0/include" \
-        "${ROOT_DIR}/third_party/rapidjson/include" \
-        "${ROOT_DIR}/third_party/rapidjson-1.1.0/include" \
-        "${ROOT_DIR}/third_party/include" \
-        "${ROOT_DIR}/../third_party/rapidjson/include" \
-        "${ROOT_DIR}/../third_party/rapidjson-1.1.0/include" \
-        "${ROOT_DIR}/../third_party/include" \
-        "${ROOT_DIR}/../rapidjson/include" \
-        "${ROOT_DIR}/../rapidjson-1.1.0/include" \
-        "/opt/rapidjson/include" \
-        "/opt/rapidjson-1.1.0/include" \
-        "/usr/include" \
-        "/usr/local/include"; do
-        if [[ -f "${candidate}/rapidjson/document.h" ]]; then
-            RAPIDJSON_INCLUDE_DIR="${candidate}"
-            break
-        fi
-    done
-fi
-if [[ -n "${RAPIDJSON_INCLUDE_DIR}" \
-    && ! -f "${RAPIDJSON_INCLUDE_DIR}/rapidjson/document.h" \
-    && -f "${RAPIDJSON_INCLUDE_DIR}/include/rapidjson/document.h" ]]; then
-    RAPIDJSON_INCLUDE_DIR="${RAPIDJSON_INCLUDE_DIR}/include"
-fi
-
 DOCS="${DOCS:-0}"
 # Scorer on Cube (20 cores on 910B3), filter on Vector (40). The filter is quantized by SEGMENT
 # count, so its useful ceiling is min(40, segments).
@@ -125,39 +99,23 @@ AGGREGATOR_BLOCK_DIM="${AGGREGATOR_BLOCK_DIM:-16}"
 # Any value <= 1.0 disables early-quit -- the check is unsatisfiable there. See kernel_topk.h.
 NPU_TOPK_FINISH_BUFFER_RATIO="${NPU_TOPK_FINISH_BUFFER_RATIO:-1.2}"
 NUM_QUERIES="${NUM_QUERIES:-0}"
-# At >1, "latency ms avg" is ms/query, p99 degenerates (every query gets the batch average) and a
-# query's TRUE latency is avg*BATCH_SIZE. Use 1 for the p99 target.
+# The scheduler records each query's full batch service latency; qps uses total timed wall time.
 BATCH_SIZE="${BATCH_SIZE:-1}"
 WARMUP="${WARMUP:-5}"
-# Pass ONE full-index dir in SHARD_INDEX_DIRS; it is replicated across DEVICE_IDS below.
-ROUND_ROBIN="${ROUND_ROBIN:-0}"
 # The contract's "固定任务分配" baseline. Only differs from dynamic when workers are NOT equally fast.
 STATIC_ASSIGN="${STATIC_ASSIGN:-0}"
-# Simulated NPU load fluctuation (contract: 模拟的 NPU 负载波动), two mechanisms: SLOW_CARDS is a
-# host-side delay, NPU_LOAD_CARDS is real contention from fr_npuload (prefer it for acceptance).
-# Do NOT enable both at once or the disturbance is counted twice.
+# Fixed NPU contention; one full load process per selected card.
 NPU_LOAD_CARDS="${NPU_LOAD_CARDS:-}"
 NPU_LOAD_DUTY="${NPU_LOAD_DUTY:-0.5}"
-NPU_LOAD_PERIOD_MS="${NPU_LOAD_PERIOD_MS:-1000}"
-NPU_LOAD_COMPUTE_WORKERS="${NPU_LOAD_COMPUTE_WORKERS:-1}"
-NPU_LOAD_COPY_WORKERS="${NPU_LOAD_COPY_WORKERS:-1}"
+NPU_LOAD_PERIOD_MS="${NPU_LOAD_PERIOD_MS:-50}"
+NPU_LOAD_COMPUTE_WORKERS="${NPU_LOAD_COMPUTE_WORKERS:-6}"
+NPU_LOAD_COPY_WORKERS="${NPU_LOAD_COPY_WORKERS:-4}"
 NPU_LOAD_COPY_BUFFER_MB="${NPU_LOAD_COPY_BUFFER_MB:-256}"
-NPU_LOAD_COPY_GAP_MS="${NPU_LOAD_COPY_GAP_MS:-2.0}"
-SLOW_CARDS="${SLOW_CARDS:-}"
-SLOW_FACTOR="${SLOW_FACTOR:-2.0}"
-SLOW_PERIOD_MS="${SLOW_PERIOD_MS:-1000}"
-SLOW_DUTY="${SLOW_DUTY:-0.5}"
-# Open-loop pacing: latency is measured from each query's ARRIVAL, so queueing counts. 0 = off.
-TARGET_QPS="${TARGET_QPS:-0}"
+NPU_LOAD_COPY_GAP_MS="${NPU_LOAD_COPY_GAP_MS:-0}"
+# Only this run's guard may configure the handshake; inherited files could block a control arm.
+unset NPUR_LOAD_REQUEST_FILE NPUR_LOAD_READY_FILE NPUR_LOAD_FAILED_FILE
 # Multi-card only, and latency is NOT meaningful in this mode. Composes with SHARD_GROUP_SIZE.
-PIPELINE="${PIPELINE:-0}"
-# No cross-card merge here, so a per-shard ratio <1 would silently truncate (0.6 -> recall ~60%).
-if [[ "${ROUND_ROBIN}" == "1" && -n "${SHARD_TOPK_RATIO:-}" \
-      && "${SHARD_TOPK_RATIO}" != "1" && "${SHARD_TOPK_RATIO}" != "1.0" ]]; then
-    echo "[Warn] ROUND_ROBIN=1: ignoring SHARD_TOPK_RATIO=${SHARD_TOPK_RATIO} (no merge to restore the" >&2
-    echo "       dropped results; it would cap recall at ~${SHARD_TOPK_RATIO}x). Forcing 1.0." >&2
-    SHARD_TOPK_RATIO=1.0
-fi
+PIPELINE="${PIPELINE:-1}"
 RECALL_QUERIES="${RECALL_QUERIES:-20}"
 DEFAULT_TOPK="${DEFAULT_TOPK:-100}"
 DEVICE_ID="${DEVICE_ID:-0}"
@@ -166,10 +124,6 @@ SHARD_INDEX_DIRS="${SHARD_INDEX_DIRS:-}"
 RECALL_REF_FILE="${RECALL_REF_FILE:-}"
 RECALL_REF_THREADS="${RECALL_REF_THREADS:-0}"
 BUILD_THREADS="${BUILD_THREADS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 32)}"
-# 1=各分片同时转换/建库。分片之间输入输出目录独立、无共享状态，所以安全；代价是内存——
-# 倒排那一步每个段都要在内存里攒整个 token->posting 表，并发的段数会翻 SHARD_NUM 倍。
-BUILD_SHARD_PARALLEL="${BUILD_SHARD_PARALLEL:-0}"
-CONVERT_THREADS="${CONVERT_THREADS:-${BUILD_THREADS}}"
 
 SHARD_DEVICES=()
 if [[ -n "${DEVICE_IDS}" ]]; then
@@ -182,16 +136,9 @@ if [[ -n "${SHARD_INDEX_DIRS}" ]]; then
     EXTERNAL_SHARDS=1
     IFS=',' read -r -a SHARD_INDEX_LIST <<< "${SHARD_INDEX_DIRS}"
 fi
-# Replicate the single full-index dir across all DEVICE_IDS.
-if [[ "${ROUND_ROBIN}" == "1" && "${EXTERNAL_SHARDS}" == "1" && "${#SHARD_INDEX_LIST[@]}" -eq 1 && "${SHARD_NUM}" -gt 1 ]]; then
-    _full="${SHARD_INDEX_LIST[0]}"
-    SHARD_INDEX_LIST=()
-    for ((_i = 0; _i < SHARD_NUM; _i++)); do SHARD_INDEX_LIST+=("${_full}"); done
-    SHARD_INDEX_DIRS="$(IFS=,; echo "${SHARD_INDEX_LIST[*]}")"
-fi
 # Every GROUP holds a full corpus split SHARD_GROUP_SIZE ways, so pass ONE group's shard dirs and
 # they are repeated per group. Cards group contiguously: the list must read s0,s1,...,s0,s1,...
-SHARD_GROUP_SIZE="${SHARD_GROUP_SIZE:-0}"
+SHARD_GROUP_SIZE="${SHARD_GROUP_SIZE:-2}"
 if [[ "${SHARD_GROUP_SIZE}" -gt 0 && "${EXTERNAL_SHARDS}" == "1" \
       && "${#SHARD_INDEX_LIST[@]}" -eq "${SHARD_GROUP_SIZE}" && "${SHARD_NUM}" -gt "${SHARD_GROUP_SIZE}" ]]; then
     if (( SHARD_NUM % SHARD_GROUP_SIZE != 0 )); then
@@ -219,25 +166,12 @@ fi
 MULTICARD=0
 { [[ "${SHARD_NUM}" -gt 0 ]] || [[ "${EXTERNAL_SHARDS}" == "1" ]]; } && MULTICARD=1
 
-shard_doc_range() {
-    local i="$1"
-    local base=$(( DOCS / SHARD_NUM ))
-    local rem=$(( DOCS % SHARD_NUM ))
-    local off=$(( i * base ))
-    local cnt="${base}"
-    [[ "${i}" -eq $(( SHARD_NUM - 1 )) ]] && cnt=$(( base + rem ))
-    echo "${off} ${cnt}"
-}
-
 # Key in NOTIFY_API_KEY (the gitignored .notify.env). NOTIFY=1 with no key just skips the mail.
 NOTIFY="${NOTIFY:-0}"
 NOTIFY_URL="${NOTIFY_URL:-https://mail.xihe.me/api/send/notification}"
 NOTIFY_API_KEY="${NOTIFY_API_KEY:-}"
 
 DO_COMPILE=1
-DO_CONVERT_QUERY=1
-DO_CONVERT_DATA=1
-DO_BUILD_INDEX=1
 DO_SEARCH=1
 PROFILE_MODE=0
 # Cross-run MEDIAN: a single 10k-query run's p99 is not reproducible run to run.
@@ -253,14 +187,10 @@ Usage: ./run.sh [options]
 
 Options:
   -c, --compile <0|1>        1=clean all previous build outputs and rebuild; 0=reuse build outputs. Default: ${DO_COMPILE}
-  --convert-query <0|1>      Convert QueryData_10000.txt to fvecs/filter/topk. Default: ${DO_CONVERT_QUERY}
-  --convert-data <0|1>       Convert dataset.bin to builder input. Default: ${DO_CONVERT_DATA}
-  --build-index <0|1>        Build new-project full-recall index. Default: ${DO_BUILD_INDEX}
   --search <0|1>             Run fr_search. Default: ${DO_SEARCH}
   --profile <0|1|2>          1=per-stage NPU timing (NPUR_PERF): aggregate [Perf] lines into an
-                             avg-per-stage table (add PERF_DUMP=1 for p99 tail attribution;
-                             single-card only -- parallel shards scramble its buckets).
-                             2=same timing, quiet: convert/build chatter goes to a log file and
+                             avg-per-stage table and invocation percentiles for grouped searches.
+                             2=same timing, quiet: compilation output goes to a log file and
                              the per-query recall mismatch lines collapse to a count. Default: ${PROFILE_MODE}
   --repeat <N>               Run the search N times and print a cross-run median of the
                              end-to-end latency stats (de-noises the p99 tail). Default: ${REPEAT}
@@ -277,9 +207,6 @@ Important environment overrides:
   CANN or ASCEND_CANN_PACKAGE_PATH   CANN toolkit path. Current: ${CANN}
   SOC_VERSION                        Ascend SoC. Current: ${SOC_VERSION}
   DATASET_FILE                       HYDSET2 dataset cache. Current: ${DATASET_FILE}
-  TAG_MAP_FILE                       Original tag_map.bin. Current: ${TAG_MAP_FILE}
-  QUERYDATA_FILE                     Original QueryData_10000.txt. Current: ${QUERYDATA_FILE}
-  RAPIDJSON_INCLUDE_DIR              Directory containing rapidjson/document.h. Current: ${RAPIDJSON_INCLUDE_DIR:-not found}
   GFLAGS_LIBRARY_DIR                 Directory containing libgflags.so, if not in a standard path. Current: ${GFLAGS_LIBRARY_DIR:-auto}
   PROTOBUF_ROOT                      Install prefix for find_package(Protobuf). Current: ${PROTOBUF_ROOT:-auto}
   PROTOBUF_LIBRARY                   Full path to libprotobuf.so, if the prefix layout does not fit. Current: ${PROTOBUF_LIBRARY:-auto}
@@ -287,9 +214,9 @@ Important environment overrides:
   PROTOC                             Full path to the protoc binary. Current: ${PROTOC:-auto}
   EXTRA_LD_LIBRARY_PATH              Extra runtime library dirs, colon-separated. Current: ${EXTRA_LD_LIBRARY_PATH:-empty}
   WORK_DIR                           Intermediate output root. Current: ${WORK_DIR}
-  DOCS                               Docs to index, 0=all. Current: ${DOCS}
-  DOC_NUM_PER_SEGMENT                Builder segment size. Current: ${DOC_NUM_PER_SEGMENT}
-  DENSITY_THRESHOLD                  Converter bitlist/bitset cutoff (density<thr -> bitlist). Lower = more bitset, less runtime conversion, bigger index. Current: ${DENSITY_THRESHOLD}
+  DOCS                               Corpus size metadata, 0=all. Current: ${DOCS}
+  DOC_NUM_PER_SEGMENT                Prepared index segment size. Current: ${DOC_NUM_PER_SEGMENT}
+  DENSITY_THRESHOLD                  Prepared index density metadata. Current: ${DENSITY_THRESHOLD}
   FULL_RECALL_TEXT_FILTER_BLOCK_DIM  Runtime filter AI-core block dim. Current: ${FULL_RECALL_TEXT_FILTER_BLOCK_DIM}
   SCORER_BLOCK_DIM                   Runtime scorer (MMad) AI-core block dim. Current: ${SCORER_BLOCK_DIM}
   NUM_QUERIES                        Queries to run, 0=all converted queries. Current: ${NUM_QUERIES}
@@ -297,9 +224,9 @@ Important environment overrides:
   HBM_SAMPLE                         Poll NPU memory every N seconds DURING the search and report the peak, 0=off. The before/after reports bracket the process and cannot see it. Costs one npu-smi fork per poll, so leave it off while measuring. Current: ${HBM_SAMPLE:-0}
   DEVICE_ID                          NPU device id (single-card). Current: ${DEVICE_ID}
   DEVICE_IDS                         comma-separated device ids for multi-card (e.g. 0,1); splits the
-                                     corpus into one shard per card. Requires DOCS>0. Current: ${DEVICE_IDS:-unset (single-card)}
+                                     indexes into complete corpus groups. Current: ${DEVICE_IDS:-unset}
   SHARD_INDEX_DIRS                   comma-separated pre-built shard index dirs (one per DEVICE_IDS entry);
-                                     reuse them and skip convert+build. Current: ${SHARD_INDEX_DIRS:-unset}
+                                     reused read-only. Current: ${SHARD_INDEX_DIRS:-unset}
   RECALL_REF_FILE                    optional recall ground-truth cache (fr_search --recall_ref_file). Current: ${RECALL_REF_FILE:-unset}
   NOTIFY                             1=email a summary after a successful search. Current: ${NOTIFY}
   NOTIFY_API_KEY                     API key for NOTIFY (put in gitignored .notify.env). Current: ${NOTIFY_API_KEY:+set}${NOTIFY_API_KEY:-unset}
@@ -323,28 +250,6 @@ parse_profile_arg() {
         echo "[ERROR] ${name} only accepts 0, 1 or 2, got: ${value}" >&2
         exit 1
     fi
-}
-
-SKIPPED_STEPS=()
-
-# 对每个分片调一次 <函数>，串行或并发由 BUILD_SHARD_PARALLEL 决定。任一分片失败即返回 1。
-run_per_shard() {   # <函数名>
-    local fn="$1" s p rc=0
-    local -a pids=()
-    if [[ "${BUILD_SHARD_PARALLEL}" == "1" && "${SHARD_NUM}" -gt 1 ]]; then
-        for ((s = 0; s < SHARD_NUM; s++)); do
-            "${fn}" "${s}" &
-            pids+=("$!")
-        done
-        for p in "${pids[@]}"; do
-            wait "${p}" || rc=1
-        done
-    else
-        for ((s = 0; s < SHARD_NUM; s++)); do
-            "${fn}" "${s}" || rc=1
-        done
-    fi
-    return "${rc}"
 }
 
 run_build_tool() {
@@ -398,22 +303,9 @@ while [[ $# -gt 0 ]]; do
             DO_COMPILE="$2"
             shift 2
             ;;
-        --convert-query)
+        --convert-query|--convert-data|--build-index)
             [[ $# -ge 2 ]] || { usage; exit 1; }
-            parse_bool_arg "$1" "$2"
-            DO_CONVERT_QUERY="$2"
-            shift 2
-            ;;
-        --convert-data)
-            [[ $# -ge 2 ]] || { usage; exit 1; }
-            parse_bool_arg "$1" "$2"
-            DO_CONVERT_DATA="$2"
-            shift 2
-            ;;
-        --build-index)
-            [[ $# -ge 2 ]] || { usage; exit 1; }
-            parse_bool_arg "$1" "$2"
-            DO_BUILD_INDEX="$2"
+            [[ "$2" == "0" ]] || { echo "[ERROR] $1 is owned by root setup.sh; load only reads prepared inputs" >&2; exit 1; }
             shift 2
             ;;
         --search)
@@ -464,14 +356,28 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "${DO_SEARCH}" == "1" ]]; then
+    for obsolete_switch in OR_ABLATE BITLIST_ABLATE BITLIST_SCATTER NPUR_OR_ABLATE NPUR_BITLIST_ABLATE NPUR_BITLIST_SCATTER; do
+        if [[ -n "${!obsolete_switch:-}" && "${!obsolete_switch}" != "0" ]]; then
+            echo "[ERROR] ${obsolete_switch} is unsupported: the load test requires complete, correct filter kernels" >&2
+            exit 1
+        fi
+    done
+    if [[ "${ROUND_ROBIN:-0}" != "0" || "${TARGET_QPS:-0}" != "0" || -n "${SLOW_CARDS:-}" || "${STREAM_MERGE:-0}" != "0" || "${SHARD_LATENCY_DUMP:-0}" != "0" || "${NPUR_PARALLEL_SCORE_FILTER:-0}" != "0" || "${PERF_DUMP:-0}" != "0" ]]; then
+        echo "[ERROR] load supports group dispatch with real NPU load; ROUND_ROBIN/TARGET_QPS/SLOW_CARDS/STREAM_MERGE/SHARD_LATENCY_DUMP/NPUR_PARALLEL_SCORE_FILTER/PERF_DUMP are unsupported" >&2
+        exit 1
+    fi
+    (( SHARD_GROUP_SIZE > 0 && SHARD_NUM >= SHARD_GROUP_SIZE && SHARD_NUM % SHARD_GROUP_SIZE == 0 )) || {
+        echo "[ERROR] load search requires DEVICE_IDS and SHARD_GROUP_SIZE dividing the card count" >&2
+        exit 1
+    }
+fi
 if [[ "${EXTERNAL_SHARDS}" == "1" ]]; then
     if [[ "${SHARD_NUM}" -ne "${#SHARD_INDEX_LIST[@]}" ]]; then
         echo "[ERROR] SHARD_INDEX_DIRS has ${#SHARD_INDEX_LIST[@]} dir(s) but DEVICE_IDS has ${SHARD_NUM} id(s);" >&2
         echo "        they must match (one device per shard index dir). Set DEVICE_IDS accordingly." >&2
         exit 1
     fi
-    DO_CONVERT_DATA=0
-    DO_BUILD_INDEX=0
 fi
 
 require_file() {
@@ -641,11 +547,10 @@ npu_util_start() {
         done
     ) &
     NPU_UTIL_PID=$!
-    trap '[[ -n "${NPU_UTIL_PID}" ]] && kill "${NPU_UTIL_PID}" 2>/dev/null' EXIT
     echo "[NPUUTIL] sampling AI Core usage for devices: ${NPU_UTIL_DEVS[*]}"
 }
 
-# Started just before the timed runs and killed right after, so it covers exactly them.
+# One fixed load spans every search process, including their index loads, as in load-old.
 NPU_LOAD_PID=""
 npu_load_start() {
     [[ -n "${NPU_LOAD_CARDS}" ]] || return 0
@@ -654,26 +559,52 @@ npu_load_start() {
         echo "[ERROR] NPU_LOAD_CARDS set but ${bin} is missing; rebuild with --compile 1." >&2
         exit 1
     fi
-    "${bin}" --devices "${NPU_LOAD_CARDS}" --duty "${NPU_LOAD_DUTY}" \
+    export NPUR_LOAD_REQUEST_FILE="${RESULT_DIR}/log/npuload.request"
+    export NPUR_LOAD_READY_FILE="${RESULT_DIR}/log/npuload.ready"
+    export NPUR_LOAD_FAILED_FILE="${RESULT_DIR}/log/npuload.failed"
+    rm -f -- "${NPUR_LOAD_REQUEST_FILE}" "${NPUR_LOAD_READY_FILE}" "${NPUR_LOAD_FAILED_FILE}"
+    printf 'ready\n' > "${NPUR_LOAD_REQUEST_FILE}"
+    local deadline=$((SECONDS + 90))
+    python3 "${ROOT_DIR}/tools/validate_load.py" guard \
+             --request "${NPUR_LOAD_REQUEST_FILE}" --ready "${NPUR_LOAD_READY_FILE}" \
+             --failed "${NPUR_LOAD_FAILED_FILE}" -- \
+             "${bin}" --devices "${NPU_LOAD_CARDS}" --duty "${NPU_LOAD_DUTY}" \
+             --rotate=false \
+             --ready_file "${NPUR_LOAD_READY_FILE}" --report_s 0.1 \
              --period_ms "${NPU_LOAD_PERIOD_MS}" \
              --compute_workers "${NPU_LOAD_COMPUTE_WORKERS}" \
              --copy_workers "${NPU_LOAD_COPY_WORKERS}" \
              --copy_buffer_mb "${NPU_LOAD_COPY_BUFFER_MB}" \
              --copy_gap_ms "${NPU_LOAD_COPY_GAP_MS}" > "${RESULT_DIR}/log/npuload.log" 2>&1 &
     NPU_LOAD_PID=$!
-    sleep 3  # let it allocate and reach steady state before the first timed query
-    if ! kill -0 "${NPU_LOAD_PID}" 2>/dev/null; then
-        echo "[ERROR] fr_npuload died on startup; see ${RESULT_DIR}/log/npuload.log" >&2
-        exit 1
-    fi
-    echo "[NpuLoad] real contention on cards ${NPU_LOAD_CARDS}: duty ${NPU_LOAD_DUTY} of every ${NPU_LOAD_PERIOD_MS}ms, ${NPU_LOAD_COMPUTE_WORKERS} compute + ${NPU_LOAD_COPY_WORKERS} copy worker(s) (pid ${NPU_LOAD_PID}, log: ${RESULT_DIR}/log/npuload.log)"
+    # Preserve the original three-second settling delay and require real initialization success.
+    sleep 3
+    while true; do
+        if [[ -e "${NPUR_LOAD_FAILED_FILE}" ]] || ! kill -0 "${NPU_LOAD_PID}" 2>/dev/null; then
+            echo "[ERROR] fr_npuload failed on startup; see ${RESULT_DIR}/log/npuload.log" >&2
+            exit 1
+        fi
+        [[ -s "${NPUR_LOAD_READY_FILE}" ]] && break
+        if (( SECONDS >= deadline )); then
+            echo "[ERROR] fr_npuload initialization timed out; see ${RESULT_DIR}/log/npuload.log" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    echo "[NpuLoad] fixed-card contention: devices=${NPU_LOAD_CARDS}; duty=${NPU_LOAD_DUTY} period_ms=${NPU_LOAD_PERIOD_MS}; ${NPU_LOAD_COMPUTE_WORKERS} compute + ${NPU_LOAD_COPY_WORKERS} copy (log: ${RESULT_DIR}/log/npuload.log)"
 }
 
 npu_load_stop() {
     [[ -n "${NPU_LOAD_PID}" ]] || return 0
-    kill "${NPU_LOAD_PID}" 2>/dev/null || true
-    wait "${NPU_LOAD_PID}" 2>/dev/null || true
+    local pid="${NPU_LOAD_PID}" status=0
     NPU_LOAD_PID=""
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" || status=$?
+    unset NPUR_LOAD_REQUEST_FILE NPUR_LOAD_READY_FILE NPUR_LOAD_FAILED_FILE
+    if (( status != 0 )); then
+        echo "[ERROR] NPU load process failed (exit ${status}); see ${RESULT_DIR}/log/npuload.log" >&2
+        return 1
+    fi
 }
 
 npu_util_stop() {
@@ -712,15 +643,9 @@ printf -- '=%.0s' $(seq 1 72); echo
 bsep "environment"
 brow "Root:" "${ROOT_DIR}"
 brow "CANN:" "${CANN}"
-brow "RapidJSON:" "${RAPIDJSON_INCLUDE_DIR:-not found}"
 bsep "data"
 brow "Dataset:" "${DATASET_FILE}"
-if [[ "${DO_CONVERT_QUERY}" == "1" ]]; then
-    brow "Tag map:" "${TAG_MAP_FILE}"
-    brow "QueryData:" "${QUERYDATA_FILE}"
-else
-    brow "Queries:" "reusing ${QUERY_OUT_DIR} (conversion skipped)"
-fi
+brow "Prepared queries:" "${QUERY_OUT_DIR}"
 brow "Work dir:" "${WORK_DIR}"
 if [[ -n "${RECALL_REF_FILE}" ]]; then
     brow "Recall ref:" "${RECALL_REF_FILE} (cached, all queries)"
@@ -728,45 +653,20 @@ else
     brow "Recall ref:" "unset (spot-check ${RECALL_QUERIES} queries)"
 fi
 bsep "run"
-if [[ "${ROUND_ROBIN}" == "1" ]]; then
-    if [[ "${STATIC_ASSIGN}" == "1" ]]; then
-        brow "Mode:" "ROUND-ROBIN baseline, FIXED assignment (${SHARD_NUM} cards, each = FULL corpus; chunk k bound to card k%N, no work stealing, no merge)"
-    else
-        brow "Mode:" "ROUND-ROBIN baseline, dynamic (${SHARD_NUM} cards, each = FULL corpus; queries work-stolen to idle cards, no merge)"
-    fi
-elif [[ "${MULTICARD}" == "1" && "${SHARD_GROUP_SIZE}" -gt 0 && "${SHARD_NUM}" -ge "${SHARD_GROUP_SIZE}" ]]; then
     _grp_pipe=""
     [[ "${PIPELINE}" == "1" ]] && _grp_pipe=", pipelined"
     _grp_disp="groups work-steal"
     [[ "${STATIC_ASSIGN}" == "1" ]] && _grp_disp="FIXED assignment, chunk k bound to group k%G, no work stealing"
     brow "Mode:" "shard GROUPS ($((SHARD_NUM / SHARD_GROUP_SIZE)) groups x ${SHARD_GROUP_SIZE} shards on ${DEVICE_IDS}${_grp_pipe}; a query fans out inside one group, ${_grp_disp})"
-elif [[ "${MULTICARD}" == "1" && "${PIPELINE}" == "1" ]]; then
-    brow "Mode:" "multi-card PIPELINE (${SHARD_NUM} shards on ${DEVICE_IDS}; batch N Extract overlaps batch N+1 Device)"
-elif [[ "${MULTICARD}" == "1" ]]; then
-    brow "Mode:" "multi-card (${SHARD_NUM} shards on devices ${DEVICE_IDS})"
-else
-    brow "Mode:" "single-card (device ${DEVICE_ID})"
-fi
 if [[ "${BATCH_SIZE}" != "1" ]]; then
-    brow "Batch:" "${BATCH_SIZE} queries/batch (avg = ms/query = 1/throughput; p99 not a tail here)"
+    brow "Batch:" "${BATCH_SIZE} queries/batch (each query records its full batch latency; qps uses timed wall time)"
 fi
 brow "Cores:" "scorer ${SCORER_BLOCK_DIM} (Cube) + filter ${FULL_RECALL_TEXT_FILTER_BLOCK_DIM} (Vector) + aggregator ${AGGREGATOR_BLOCK_DIM}"
 if [[ -n "${CARD_CPUS:-}" ]]; then
     brow "Affinity:" "per-card pinning ${CARD_CPUS} (CARD_CPUS, one core list per DEVICE_IDS entry; keeps each card's DMA and host buffers on its own NUMA node)"
 fi
-if [[ "${TARGET_QPS}" != "0" ]]; then
-    brow "Load:" "open-loop, offered ${TARGET_QPS} qps (TARGET_QPS; latency measured from each query's arrival, so queueing counts)"
-fi
 if [[ -n "${NPU_LOAD_CARDS}" ]]; then
-    brow "Fluctuation:" "REAL contention on cards ${NPU_LOAD_CARDS} (NPU_LOAD_CARDS; fr_npuload takes Cube + HBM ${NPU_LOAD_DUTY} of every ${NPU_LOAD_PERIOD_MS}ms)"
-fi
-if [[ -n "${SLOW_CARDS}" ]]; then
-    brow "Fluctuation:" "cards ${SLOW_CARDS} run ${SLOW_FACTOR}x slower for ${SLOW_DUTY} of every ${SLOW_PERIOD_MS}ms (SLOW_CARDS; host-side delay injection)"
-fi
-if [[ -n "${NPU_LOAD_CARDS}" && -n "${SLOW_CARDS}" ]]; then
-    echo "[ERROR] NPU_LOAD_CARDS and SLOW_CARDS are both set; the disturbance would be applied twice." >&2
-    echo "        Use NPU_LOAD_CARDS (real contention) for acceptance numbers, or SLOW_CARDS alone." >&2
-    exit 1
+    brow "Fluctuation:" "REAL contention on cards ${NPU_LOAD_CARDS} (compute=${NPU_LOAD_COMPUTE_WORKERS}, copy=${NPU_LOAD_COPY_WORKERS}; duty=${NPU_LOAD_DUTY} period=${NPU_LOAD_PERIOD_MS}ms)"
 fi
 bsep "optimizations"
 # Every row starts with two spaces + the CAPS env name, so what is ON can be grepped.
@@ -775,16 +675,13 @@ if [[ "${POOL_POSTINGS}" == "1" ]]; then
 else
     brow "POOL_POSTINGS=0" "raw-malloc baseline"
 fi
-case "${NPUR_PARALLEL_SCORE_FILTER:-0}:${NPUR_OVERLAP_POSTEXPR:-1}" in
-    1:*) brow "PARALLEL_SCORE_FILTER=1" "scorer/filter on two threads (worse p99)" ;;
-    *:0) brow "OVERLAP_POSTEXPR=0" "serial via executor (pre-overlap baseline)" ;;
-    *:2) brow "OVERLAP_POSTEXPR=2" "no overlap (control arm)" ;;
+case "${NPUR_OVERLAP_POSTEXPR:-1}" in
+    0) brow "OVERLAP_POSTEXPR=0" "serial via executor (pre-overlap baseline)" ;;
+    2) brow "OVERLAP_POSTEXPR=2" "no overlap (control arm)" ;;
     *)   brow "OVERLAP_POSTEXPR=1" "post-expr built inside the scorer kernel window" ;;
 esac
 [[ "${NPUR_OVERLAP_POSTING:-0}" == "1" ]] && \
     brow "OVERLAP_POSTING=1" "posting prep inside the scorer window too"
-[[ "${STREAM_MERGE:-0}" == "1" ]] && \
-    brow "STREAM_MERGE=1" "k-way merge folds shards as they finish"
 if [[ "${PACKED_SORT:-0}" == "1" || "${RADIX_SORT:-0}" == "1" ]]; then
     _hostsort="host sort on packed 8-byte keys"
     [[ "${RADIX_SORT:-0}" == "1" ]] && _hostsort="${_hostsort} + radix"
@@ -851,15 +748,8 @@ esac
 printf -- '=%.0s' $(seq 1 72); echo
 
 dbg "banner done; checking dataset: ${DATASET_FILE}"
-require_file "${DATASET_FILE}" "dataset.bin"
+[[ "${DO_SEARCH}" == "0" ]] || require_file "${DATASET_FILE}" "dataset.bin"
 dbg "dataset ok; MULTICARD=${MULTICARD} EXTERNAL_SHARDS=${EXTERNAL_SHARDS} DOCS=${DOCS} SHARD_NUM=${SHARD_NUM}"
-
-if [[ "${MULTICARD}" == "1" && "${EXTERNAL_SHARDS}" == "0" && "${DOCS}" -eq 0 ]]; then
-    echo "[ERROR] multi-card build (DEVICE_IDS=${DEVICE_IDS}) needs DOCS=<total corpus size> so the" >&2
-    echo "        corpus can be split into ${SHARD_NUM} equal shards. Set DOCS, or pass" >&2
-    echo "        SHARD_INDEX_DIRS to search pre-built shards instead." >&2
-    exit 1
-fi
 
 dbg "sourcing CANN setenv: ${CANN}/bin/setenv.bash (exists=$([[ -f "${CANN}/bin/setenv.bash" ]] && echo yes || echo no))"
 if [[ -f "${CANN}/bin/setenv.bash" ]]; then
@@ -911,16 +801,9 @@ if [[ -n "${RUNTIME_LD_LIBRARY_PATH}" ]]; then
 fi
 dbg "Host libs: ${RUNTIME_LD_LIBRARY_PATH}"
 echo "[Info] host library path: ${#RUNTIME_LIBRARY_DIRS[@]} dirs on LD_LIBRARY_PATH (DEBUG=1 to print them)"
-dbg "entering stages: compile=${DO_COMPILE} convert_query=${DO_CONVERT_QUERY} convert_data=${DO_CONVERT_DATA} build_index=${DO_BUILD_INDEX} search=${DO_SEARCH}"
+dbg "entering stages: compile=${DO_COMPILE} search=${DO_SEARCH}"
 
 if [[ "${DO_COMPILE}" == "1" ]]; then
-    if [[ -z "${RAPIDJSON_INCLUDE_DIR}" || ! -f "${RAPIDJSON_INCLUDE_DIR}/rapidjson/document.h" ]]; then
-        echo "[ERROR] RapidJSON headers not found." >&2
-        echo "        Put RapidJSON at ${ROOT_DIR}/rapidjson-1.1.0/include," >&2
-        echo "        or run: RAPIDJSON_INCLUDE_DIR=/path/to/rapidjson/include ./run.sh -c 1" >&2
-        exit 1
-    fi
-
     echo "[Step] Cleaning previous compile outputs..."
     rm -rf "${ROOT_DIR}/build" "${ROOT_DIR}/build_device"
     [[ "${VERBOSE_BUILD:-0}" != "1" ]] && \
@@ -944,8 +827,6 @@ if [[ "${DO_COMPILE}" == "1" ]]; then
     echo "[Step] Building host tools..."
     run_build_tool cmake -S "${ROOT_DIR}/src" -B "${ROOT_DIR}/build" \
         -DASCEND_CANN_PACKAGE_PATH="${CANN}" \
-        -DSOC_VERSION="${SOC_VERSION}" \
-        -DRAPIDJSON_INCLUDE_DIR="${RAPIDJSON_INCLUDE_DIR}" \
         -DNPUR_EXTRA_RPATH_DIRS="${RUNTIME_RPATH_DIRS}" \
         "${PROTOBUF_CMAKE_ARGS[@]}"
     run_build_tool cmake --build "${ROOT_DIR}/build" -j "${BUILD_THREADS}"
@@ -954,123 +835,17 @@ else
     echo "[Step] Skipping compile due to -c 0. Reusing existing build/fr_* artifacts."
 fi
 
-# Write-side switch, so the A/B is two indexes rather than two binaries; changing it needs
-# --convert-data 1. An index written this way needs a binary that knows the layout -- an older
-# one reads layout code 4 as a pair-encoded posting and computes K wrong.
-export NPUR_SPARSE_PACKED="${SPARSE_PACKED:-1}"
-
-require_executable "${ROOT_DIR}/build/fr_converter"
-require_executable "${ROOT_DIR}/build/fr_builder"
 require_executable "${ROOT_DIR}/build/fr_search"
-
+require_executable "${ROOT_DIR}/build/fr_npuload"
 mkdir -p "${WORK_DIR}" "${RESULT_DIR}"
-
-if [[ "${DO_CONVERT_QUERY}" == "1" ]]; then
-    require_file "${TAG_MAP_FILE}" "tag_map.bin"
-    require_file "${QUERYDATA_FILE}" "QueryData_10000.txt"
-    echo "[Step] Converting QueryData to fr_search inputs..."
-    python3 "${ROOT_DIR}/tools/convert_querydata.py" \
-        --query "${QUERYDATA_FILE}" \
-        --tag-map "${TAG_MAP_FILE}" \
-        --dataset "${DATASET_FILE}" \
-        --out-dir "${QUERY_OUT_DIR}"
-else
-    SKIPPED_STEPS+=("query conversion")
-fi
-
 QUERY_FVECS="${QUERY_OUT_DIR}/queries.fvecs"
 FILTER_FILE="${QUERY_OUT_DIR}/filters.txt"
 TOPK_FILE="${QUERY_OUT_DIR}/topk.txt"
-require_file "${QUERY_FVECS}" "converted queries.fvecs"
-require_file "${FILTER_FILE}" "converted filters.txt"
-require_file "${TOPK_FILE}" "converted topk.txt"
-
-if [[ "${DO_CONVERT_DATA}" == "1" ]]; then
-    echo "[Step] Converting HYDSET2 dataset to builder input..."
-    if [[ "${MULTICARD}" == "1" ]]; then
-        # fr_converter's mkdir is per-directory, so the per-shard --out needs its parent to exist.
-        mkdir -p "${CONVERTER_IN_DIR}"
-        convert_one_shard() {
-            local s="$1" off cnt shard_in t0
-            read -r off cnt <<< "$(shard_doc_range "${s}")"
-            shard_in="${CONVERTER_IN_DIR}/shard${s}"
-            echo "  shard ${s}: docs [${off}, $((off + cnt))) -> ${shard_in}"
-            rm -rf "${shard_in}"
-            t0=${SECONDS}
-            BUILD_LOG_TAG=".convert.shard${s}" \
-                run_build_tool "${ROOT_DIR}/build/fr_converter" \
-                    --mode hw --dataset "${DATASET_FILE}" --out "${shard_in}" \
-                    --doc_offset "${off}" --docs "${cnt}" \
-                    --doc_num_per_segment "${DOC_NUM_PER_SEGMENT}" \
-                    --density_threshold "${DENSITY_THRESHOLD}" --threads "${CONVERT_THREADS}" || return 1
-            echo "[ConvertTime] shard ${s}: $((SECONDS - t0))s"
-        }
-        _conv_t0=${SECONDS}
-        _conv_mode="serial"
-        [[ "${BUILD_SHARD_PARALLEL}" == "1" && "${SHARD_NUM}" -gt 1 ]] && _conv_mode="parallel"
-        run_per_shard convert_one_shard || exit 1
-        # 串行时合计即各分片之和；并行时合计是最慢那一片，差额就是这个开关省下的时间
-        echo "[ConvertTime] ${SHARD_NUM} shard(s) total $((SECONDS - _conv_t0))s (${_conv_mode})"
-    else
-        rm -rf "${CONVERTER_IN_DIR}"
-        converter_args=(
-            --mode hw
-            --dataset "${DATASET_FILE}"
-            --out "${CONVERTER_IN_DIR}"
-            --docs "${DOCS}"
-            --doc_num_per_segment "${DOC_NUM_PER_SEGMENT}"
-            --density_threshold "${DENSITY_THRESHOLD}"
-            --threads "${CONVERT_THREADS}"
-        )
-        run_build_tool "${ROOT_DIR}/build/fr_converter" "${converter_args[@]}"
-    fi
-else
-    SKIPPED_STEPS+=("dataset conversion")
-fi
-
-if [[ "${DO_BUILD_INDEX}" == "1" ]]; then
-    echo "[Step] Building full-recall index..."
-    if [[ "${MULTICARD}" == "1" ]]; then
-        mkdir -p "${INDEX_DIR}"  # per-shard --data_out (INDEX_DIR/shardN) needs its parent
-        # 并发时把线程均分，免得 SHARD_NUM 份各开 nproc 个线程、相互抢核
-        _bld_threads="${BUILD_THREADS}"
-        _bld_mode="serial"
-        if [[ "${BUILD_SHARD_PARALLEL}" == "1" && "${SHARD_NUM}" -gt 1 ]]; then
-            _bld_mode="parallel"
-            _bld_threads=$(( BUILD_THREADS / SHARD_NUM ))
-            (( _bld_threads > 0 )) || _bld_threads=1
-        fi
-        build_one_shard() {
-            local s="$1" shard_in shard_index t0 log
-            shard_in="${CONVERTER_IN_DIR}/shard${s}"
-            shard_index="${INDEX_DIR}/shard${s}"
-            log="${RESULT_DIR}/log/build.build.shard${s}.log"
-            echo "  building shard ${s} -> ${shard_index}"
-            rm -rf "${shard_index}"
-            t0=${SECONDS}
-            BUILD_LOG_TAG=".build.shard${s}" NPUR_EXECUTOR_THREADS="${_bld_threads}" NPUR_LOG_LEVEL=WARN \
-                run_build_tool "${ROOT_DIR}/build/fr_builder" \
-                    --data_dir "${shard_in}" --data_out "${shard_index}" || return 1
-            echo "[BuildTime] shard ${s}: $((SECONDS - t0))s"
-            # fr_builder 的输出进 run_build_tool 的安静日志，把那行分解捞出来
-            grep -h '^\[SegTime\]' "${log}" 2>/dev/null | tail -1 | sed "s|^|  shard ${s} |" || true
-        }
-        _bld_t0=${SECONDS}
-        run_per_shard build_one_shard || exit 1
-        echo "[BuildTime] ${SHARD_NUM} shard(s) total $((SECONDS - _bld_t0))s (${_bld_mode}, ${_bld_threads} threads/shard)"
-        # The only per-shard figure trustworthy on a shared card: --mem-report reads device-wide HBM.
-        echo "[Step] Per-shard index size:"
-        du -sh "${INDEX_DIR}"/shard* 2>/dev/null | sed 's/^/  /'
-        du -sh "${INDEX_DIR}" 2>/dev/null | sed 's/^/  total: /'
-    else
-        rm -rf "${INDEX_DIR}"
-        NPUR_EXECUTOR_THREADS="${BUILD_THREADS}" NPUR_LOG_LEVEL=WARN \
-            run_build_tool "${ROOT_DIR}/build/fr_builder" --data_dir "${CONVERTER_IN_DIR}" --data_out "${INDEX_DIR}"
-        echo "[Step] Index size:"
-        du -sh "${INDEX_DIR}" 2>/dev/null | sed 's/^/  /'
-    fi
-else
-    SKIPPED_STEPS+=("index build")
+if [[ "${DO_SEARCH}" == "1" ]]; then
+    python3 "${ROOT_DIR}/tools/check_query_cache.py" "${QUERY_OUT_DIR}"
+    require_file "${QUERY_FVECS}" "converted queries.fvecs"
+    require_file "${FILTER_FILE}" "converted filters.txt"
+    require_file "${TOPK_FILE}" "converted topk.txt"
 fi
 
 if [[ "${DO_SEARCH}" == "1" ]]; then
@@ -1109,10 +884,7 @@ if [[ "${DO_SEARCH}" == "1" ]]; then
             exit 1
         fi
     fi
-    if [[ ${#SKIPPED_STEPS[@]} -gt 0 ]]; then
-    echo "[Step] Skipping: $(IFS=', '; echo "${SKIPPED_STEPS[*]}")"
-fi
-echo "[Step] Index on disk:"
+    echo "[Step] Index on disk:"
     if [[ -n "${shard_index_dirs}" ]]; then
         du -sh ${shard_index_dirs//,/ } 2>/dev/null | sed 's/^/  /' || true
     else
@@ -1166,11 +938,6 @@ echo "[Step] Index on disk:"
     npur_switch BITLIST_POSTING_MAJOR NPUR_BITLIST_POSTING_MAJOR "0"
     # Pools grow a block to the largest size EVER requested, not the current one. Set 0 for the old.
     export NPUR_POOL_HIGH_WATER="${POOL_HIGH_WATER:-1}"
-    # Scatter is a silent no-op on some CANN builds, so RECALL is the result here, not the timing.
-    # 1 = offsets as stored (bytes), 2 = halved to element indices.
-    if [[ -n "${BITLIST_SCATTER:-}" && "${BITLIST_SCATTER}" != "0" ]]; then
-        export NPUR_BITLIST_SCATTER="${BITLIST_SCATTER}"
-    fi
     # Needs NPUR_OVERLAP_POSTING=1, which alone skips these queries (~98% at a non-zero threshold).
     npur_switch OVERLAP_POSTING_BITLIST NPUR_OVERLAP_POSTING_BITLIST
     # [POOLSTAT] pool ids: 0 vector-score result, 1 filter result, 2 filter stack, 3 bitlist->bitset,
@@ -1211,17 +978,6 @@ echo "[Step] Index on disk:"
     npur_switch CLASSIFY_FAST NPUR_CLASSIFY_FAST "${SPARSE_DIRECT}"
     # Defaults to SPARSE_DIRECT. 0 = the padded helper that walks the remainder with scalar GM reads.
     npur_switch OR_ALIGNED_COPY NPUR_OR_ALIGNED_COPY "${SPARSE_DIRECT}"
-    # OR_ABLATE=1|2|3 leaves one step out of ApplySparse; the three are strict subsets, so each piece
-    # is a difference between arms:
-    #   full - 1 = the placement loop   1 - 2 = the input DataCopy   3 = the floor
-    #   2 - 3 = AllocTensor, both queue round trips and FreeTensor
-    # WRONG RESULTS BY DESIGN: read only TextFilter_BitmapTextFilter_Kernel under --profile 2.
-    if [[ -n "${OR_ABLATE:-}" && "${OR_ABLATE}" != "0" ]]; then
-        export NPUR_OR_ABLATE="${OR_ABLATE}"
-        echo "[WARN] OR_ABLATE=${OR_ABLATE}: FilterOrOp is deliberately skipping work, so the"
-        echo "[WARN] filter results and the recall under it are WRONG BY DESIGN. Only the"
-        echo "[WARN] per-stage kernel timing is meaningful."
-    fi
     # OR nodes take their sparse postings encoded instead of converted; AND and NOT keep converting.
     # Automatically refused when GetMaxPostingLength exceeds the 16KB tile buffer (den >= ~0.021).
     npur_switch SPARSE_DIRECT NPUR_SPARSE_DIRECT
@@ -1229,12 +985,6 @@ echo "[Step] Index on disk:"
     if [[ "${EXPR_STATS:-0}" == "1" ]]; then
         export NPUR_EXPR_STATS=1
         [[ -n "${EXPR_STATS_EVERY:-}" ]] && export NPUR_EXPR_STATS_EVERY="${EXPR_STATS_EVERY}"
-    fi
-    # WRONG RESULTS BY DESIGN: read only the per-stage kernel timing, never recall.
-    if [[ -n "${BITLIST_ABLATE:-}" && "${BITLIST_ABLATE}" != "0" ]]; then
-        export NPUR_BITLIST_ABLATE="${BITLIST_ABLATE}"
-        echo "[WARN] BITLIST_ABLATE=${BITLIST_ABLATE}: the bitlist->bitset kernel is deliberately"
-        echo "       incomplete. Results are WRONG; only the kernel timing is meaningful."
     fi
     if [[ "${LATENCY_DUMP:-0}" == "1" ]]; then
         search_args+=(--latency_dump "${RESULT_DIR}/log/per_query_latency.tsv")
@@ -1260,32 +1010,14 @@ echo "[Step] Index on disk:"
     if [[ -n "${CARD_CPUS:-}" ]]; then
         search_args+=(--card_cpus "${CARD_CPUS}")
     fi
-    # Hides the host merge behind the straggler. Byte-identical results (deterministic tie-break).
-    if [[ "${STREAM_MERGE:-0}" == "1" ]]; then
-        search_args+=(--stream_merge)
-    fi
-    if [[ "${ROUND_ROBIN}" == "1" ]]; then
-        search_args+=(--round_robin)
-    fi
     if [[ "${SHARD_GROUP_SIZE}" -gt 0 ]]; then
         search_args+=(--shard_group_size "${SHARD_GROUP_SIZE}")
     fi
     if [[ "${STATIC_ASSIGN}" == "1" ]]; then
         search_args+=(--static_assign)
     fi
-    if [[ -n "${SLOW_CARDS}" ]]; then
-        search_args+=(--slow_cards "${SLOW_CARDS}" --slow_factor "${SLOW_FACTOR}"
-                      --slow_period_ms "${SLOW_PERIOD_MS}" --slow_duty "${SLOW_DUTY}")
-    fi
-    if [[ "${TARGET_QPS}" != "0" ]]; then
-        search_args+=(--target_qps "${TARGET_QPS}")
-    fi
     if [[ "${PIPELINE}" == "1" ]]; then
         search_args+=(--pipeline)
-    fi
-    # Per-query per-shard TSV: slowest shard vs host merge. Needs --batch_size 1 to be per-query.
-    if [[ "${SHARD_LATENCY_DUMP:-0}" == "1" ]]; then
-        search_args+=(--shard_latency_dump "${RESULT_DIR}/log/per_shard_latency.tsv")
     fi
     if [[ "${MEM_REPORT}" == "1" ]]; then
         search_args+=(--mem_report)
@@ -1344,6 +1076,8 @@ echo "[Step] Index on disk:"
     npu_util_start
     npu_load_start
     run_latency_lines=()
+    run_search_logs=()
+    run_search_suffixes=()
     for ((run = 1; run <= REPEAT; run++)); do
     run_suffix=""
     if [[ "${REPEAT}" -gt 1 ]]; then
@@ -1351,13 +1085,13 @@ echo "[Step] Index on disk:"
         echo "[Step] Search run ${run}/${REPEAT}..."
     fi
     search_log="${RESULT_DIR}/log/fr_search${run_suffix}.log"
+    run_search_logs+=("${search_log}")
+    run_search_suffixes+=("${run_suffix}")
     set +e
     if [[ "${PROFILE_MODE}" != "0" ]]; then
         # awk stream-aggregates the [Perf] lines so the 10k x N-stage raw output never hits the log.
         perf_file="${RESULT_DIR}/log/fr_search_perf${run_suffix}.txt"
         : > "${perf_file}"
-        # RecordGuard prints the outer "BatchSearch" line LAST per query (RAII), so every [Perf] line is
-        # tagged with the current q and q is bumped after each BatchSearch. q 0..4 are the warmup queries.
         perf_raw="${RESULT_DIR}/log/fr_search_perf_raw${run_suffix}.tsv"
         : > "${perf_raw}"
         # quiet=1 (--profile 2) folds the per-query recall lines into a count -- the count is still printed.
@@ -1366,8 +1100,7 @@ echo "[Step] Index on disk:"
                 /^\[Perf\]/ {
                     us=$(NF-1); tag=$2; for (i=3;i<=NF-2;i++) tag=tag " " $i;
                     s[tag]+=us; c[tag]++;
-                    if (raw != "") printf "%d\t%s\t%d\n", q, tag, us > raw;
-                    if (tag == "BatchSearch") q++;
+                    if (raw != "") printf "%s\t%d\n", tag, us > raw;
                     next
                 }
                 quiet == 1 && /^\[Result\] q[0-9]+ recall=/ { mismatch++; next }
@@ -1396,9 +1129,9 @@ vals = defaultdict(list)
 with open(os.environ["PERF_RAW"]) as f:
     for line in f:
         parts = line.rstrip("\n").split("\t")
-        if len(parts) != 3:
+        if len(parts) != 2:
             continue
-        vals[parts[1]].append(int(parts[2]))
+        vals[parts[0]].append(int(parts[1]))
 def pct(a, p):
     if not a:
         return 0
@@ -1415,39 +1148,6 @@ for p99, p50, p90, mx, cnt, stage in rows:
     print(f"{p50:>10d} {p90:>10d} {p99:>10d} {mx:>10d} {cnt:>9d}  {stage}")
 PY
         fi
-        # Needs the q tagging above, which assumes ONE BatchSearch in flight. Multi-card breaks it and THE
-        # OUTPUT LOOKS PLAUSIBLE ANYWAY -- single-card only. The percentile table above ignores q entirely.
-        if [[ "${PERF_DUMP:-0}" == "1" && -s "${perf_raw}" && "${SHARD_NUM}" -gt 1 ]]; then
-            echo "[Info] PERF_DUMP tail attribution skipped: it needs single-card (${SHARD_NUM} shards here)." >&2
-            echo "       The q tagging assumes serial BatchSearch; parallel shards scramble the buckets." >&2
-        elif [[ "${PERF_DUMP:-0}" == "1" && -s "${perf_raw}" ]]; then
-            # Per-stage avg over all timed queries vs the slowest 1%, ranked by their BatchSearch total.
-            PERF_RAW="${perf_raw}" python3 - <<'PY' | tee -a "${search_log}"
-import os, collections
-raw = os.environ["PERF_RAW"]
-q = collections.defaultdict(dict)          # q -> {stage: us}
-with open(raw) as f:
-    for line in f:
-        qi, stage, us = line.rstrip("\n").split("\t")
-        q[int(qi)][stage] = q[int(qi)].get(stage, 0) + int(us)
-# Drop the 5 warmup queries (indices 0..4); keep timed queries only.
-timed = [q[i] for i in sorted(q) if i >= 5 and "BatchSearch" in q[i]]
-if not timed:
-    raise SystemExit(0)
-timed.sort(key=lambda d: d["BatchSearch"], reverse=True)
-n = len(timed)
-k = max(1, n // 100)                        # slowest 1%
-slow = timed[:k]
-stages = sorted({s for d in timed for s in d}, key=lambda s: -sum(d.get(s, 0) for d in timed))
-def avg(rows, s): return sum(d.get(s, 0) for d in rows) / len(rows)
-print(f"\n==== p99 TAIL per-stage: slowest {k}/{n} queries (by BatchSearch total) vs all ====")
-print(f"{'avg_all_us':>12} {'avg_slow1%_us':>14} {'x':>7}  stage")
-for s in stages:
-    a, b = avg(timed, s), avg(slow, s)
-    r = (b / a) if a > 0 else 0
-    print(f"{a:12.1f} {b:14.1f} {r:7.1f}  {s}")
-PY
-        fi
     else
         NPUR_LOG_LEVEL="${NPUR_LOG_LEVEL:-ERROR}" "${ROOT_DIR}/build/fr_search" "${search_args[@]}" 2>&1 | tee "${search_log}"
         rc=${PIPESTATUS[0]}
@@ -1462,6 +1162,16 @@ PY
     echo "[Done] Search log: ${search_log}"
     done
     npu_load_stop
+    if [[ -n "${NPU_LOAD_CARDS}" ]]; then
+        # Flush the shared load log first, then validate each exact query window separately.
+        for ((run_index = 0; run_index < ${#run_search_logs[@]}; run_index++)); do
+            python3 "${ROOT_DIR}/tools/validate_load.py" coverage \
+                --search-log "${run_search_logs[run_index]}" --load-log "${RESULT_DIR}/log/npuload.log" \
+                --groups "$(awk -F, '{print NF}' <<< "${NPU_LOAD_CARDS}")" --devices "${NPU_LOAD_CARDS}" \
+                --compute "${NPU_LOAD_COMPUTE_WORKERS}" --copy "${NPU_LOAD_COPY_WORKERS}" \
+                --output "${RESULT_DIR}/log/load_coverage${run_search_suffixes[run_index]}.json"
+        done
+    fi
     npu_util_stop
     npu_hbm_sample_stop
     npu_hbm_report after
@@ -1539,11 +1249,9 @@ if [[ "${DO_SEARCH}" == "1" && "${NOTIFY}" == "1" ]]; then
         # CONFIG_TAG carries only segment size and density, so without this every mail from an A/B sweep
         # of any other knob has an identical subject.
         notify_diff=""
-        [[ "${NPUR_PARALLEL_SCORE_FILTER:-0}" != "0" ]] && notify_diff+=" parallel_sf=1"
         [[ "${NPUR_OVERLAP_POSTEXPR:-1}" != "1" ]] && notify_diff+=" overlap_postexpr=${NPUR_OVERLAP_POSTEXPR}"
         [[ "${NPUR_OVERLAP_POSTING:-0}" != "0" ]] && notify_diff+=" overlap_posting=1"
         [[ "${SHARD_WORKER_POOL:-1}" != "1" ]] && notify_diff+=" worker_pool=0"
-        [[ "${STREAM_MERGE:-0}" != "0" ]] && notify_diff+=" stream_merge=1"
         [[ "${PACKED_SORT:-0}" != "0" ]] && notify_diff+=" packed_sort=1"
         [[ "${RADIX_SORT:-0}" != "0" ]] && notify_diff+=" radix_sort=1"
         [[ -n "${SHARD_TOPK_RATIO:-}" && "${SHARD_TOPK_RATIO}" != "1" && "${SHARD_TOPK_RATIO}" != "1.0" ]] && notify_diff+=" shard_topk=${SHARD_TOPK_RATIO}"
@@ -1563,9 +1271,9 @@ if [[ "${DO_SEARCH}" == "1" && "${NOTIFY}" == "1" ]]; then
             printf 'devices:  %s\n' "${notify_devices}"
             printf 'cores:    scorer %s (Cube) + filter %s (Vector)\n' \
                 "${SCORER_BLOCK_DIM}" "${FULL_RECALL_TEXT_FILTER_BLOCK_DIM}"
-            printf 'knobs:    fbr=%s topk_loop=%s worker_pool=%s parallel_sf=%s overlap_postexpr=%s postings=%s\n' \
+            printf 'knobs:    fbr=%s topk_loop=%s worker_pool=%s overlap_postexpr=%s postings=%s\n' \
                 "${NPU_TOPK_FINISH_BUFFER_RATIO}" "${NPU_TOPK_LOOP_COUNT:-gflag-default}" \
-                "${SHARD_WORKER_POOL:-1}" "${NPUR_PARALLEL_SCORE_FILTER:-0}" \
+                "${SHARD_WORKER_POOL:-1}" \
                 "${NPUR_OVERLAP_POSTEXPR:-0}" "${POOL_POSTINGS}"
             printf 'queries:  %s   repeat=%s\n' "${notify_nq}" "${REPEAT}"
             if [[ -s "${notify_median_log}" ]]; then

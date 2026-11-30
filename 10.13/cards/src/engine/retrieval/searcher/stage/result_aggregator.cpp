@@ -13,7 +13,7 @@
 #include "acl/acl.h"
 #include "ascend_device/aclrtlaunch_Aggregator.h"
 #include "ascend_device/aclrtlaunch_TOPK.h"
-#include "configuration/develop_configuration.h"
+#include "src/configuration/develop_configuration.h"
 #include "src/utils/logger.h"
 #include "src/full_recall/core/constant_definition.h"
 #include "src/full_recall/core/log_definition.h"
@@ -28,11 +28,9 @@ const uint32_t TOPK_MIN_LIMIT = 1024;
 const uint32_t RESULT_MESSAGE_SIZE_IN_DEVICE = 16;
 const uint32_t RESULT_MESSAGE_BYTE_SIZE_IN_DEVICE = RESULT_MESSAGE_SIZE_IN_DEVICE * SIZEOF_FLOAT * 48;
 const uint32_t MAX_BLOCK_SIZE = 5888;  // 256*23; must be a multiple of 256 and keep the aggregator kernel within UB
-// A core count that does not divide blockNumber makes the tail core the straggler; at 5M
-// docs/shard blockNumber is 850 = 2*5^2*17.
+// Uneven block division leaves extra work on the last core.
 const uint32_t BLOCK_DIM_MAX = 40;
-// Where TOPK writes its own counts under NPUR_FUSE_AGG_TOPK. The block is 16*48 = 768 uint32
-// and the Aggregator uses core i's slot at i*16, i < 40, so 640..703 is free for kernel_topk.h.
+// Aggregator counts occupy [0, 640); reserve [640, 704) for fused TOPK counts.
 const uint32_t kTopkCountElemOffset = BLOCK_DIM_MAX * 16;
 
 bool compareDesc(const ScoreWithIndex& a, const ScoreWithIndex& b) {
@@ -64,8 +62,7 @@ static bool RadixSortMode() {
     return enabled;
 }
 
-// Keys are unique, so this is byte-identical to std::sort with greater<>. firstShift 32 sorts
-// the high 4 bytes only and leaves ties in input order -- every pass is a stable counting sort.
+// firstShift=32 sorts only scores, preserving the input order for ties.
 static void RadixSortDescU64(std::vector<uint64_t>& keys, int firstShift = 0) {
     const size_t n = keys.size();
     if (n < 2) {
@@ -225,10 +222,7 @@ bool ResultAggregator::BatchAggregateMode() {
     return on;
 }
 
-// NPUR_TOPK_CONCURRENT=1: streams of their own for the second and later TOPK kernels. TOPK is
-// single-core by construction (blockDim 1, and kernel_topk.h never reads GetBlockIdx).
-// NPUR_EXTRACT_FAST=1: sort keys built in DESCENDING index order so a stable 4-pass radix
-// reproduces the 8-pass order, and the result loop split into one pass per memory.
+// Descending candidate indices preserve tie order in the score-only radix path.
 static bool ExtractFastMode() {
     static const bool on = npur_env::On("NPUR_EXTRACT_FAST");
     return on;
@@ -239,23 +233,19 @@ static bool TopkConcurrentMode() {
     return on;
 }
 
-// NPUR_FUSE_AGG_TOPK=1: TOPK queues behind its Aggregator on the same stream, writing its counts
-// at kTopkCountElemOffset so one D2H brings back both. A query that matched nothing then reaches
-// the kernel -- that is what kernel_topk.h's m_realDocNum guard is for.
+// Fused TOPK shares the aggregator stream and count buffer.
 static bool FuseAggTopkMode() {
     static const bool on = npur_env::On("NPUR_FUSE_AGG_TOPK");
     return on;
 }
 
-// NPUR_TOPK_COUNTS_IN_PLACE=1: TOPK reads the counts at the stride the Aggregator wrote them,
-// not from a host-packed upload.
+// Read aggregator counts in place instead of uploading packed counts.
 static bool TopkCountsInPlaceMode() {
     static const bool on = npur_env::On("NPUR_TOPK_COUNTS_IN_PLACE");
     return on;
 }
 
-// NPUR_AGG_CONCURRENT=<N> (default 1 = off): Aggregator kernels over N streams. Never on a
-// shared stream -- it would no longer be ordered behind the filter kernels it reads.
+// Concurrent aggregator streams cannot share a pending filter stream.
 static uint32_t AggConcurrentStreams() {
     static const uint32_t v = npur_env::U32Clamped("NPUR_AGG_CONCURRENT", 1, 1, 8);
     return v;
@@ -472,8 +462,8 @@ bool ResultAggregator::AggrAndTopKDeviceBatch(const std::vector<uint8_t*>& filte
              reinterpret_cast<uint8_t*>(slot[q].docLocationResultChunk.data), countDevice + q * countStride, docNumber,
              blockNumber, blockLength, lastBlockLength);
         }
-        // Only with a single lane: on another stream TOPK is not ordered behind its input.
-        if (fuse && lanes.size() == 1) {
+        // Fusion requires one stream lane and multi-core output; single-core tails can retain stale IDs.
+        if (fuse && lanes.size() == 1 && blockDimAggregator > 1) {
             const uint32_t blockNumberShardAgg = blockNumber / blockDimAggregator;
             for (size_t q = 0; q < n; ++q) {
                 BatchSlot& s = slot[q];
@@ -573,7 +563,6 @@ bool ResultAggregator::AggrAndTopKDeviceBatch(const std::vector<uint8_t*>& filte
     }
     CHECK_ACL_ONLY_LOG(aclrtFreeHost(hostCounts));
 
-    // A synchronous D2H costs 18-20us whatever it carries: calls are the cost here, not bytes.
     size_t topkCount = 0;
     for (size_t q = 0; q < n; ++q)
         if (slot[q].topk)
@@ -647,8 +636,7 @@ bool ResultAggregator::AggrAndTopKDeviceBatch(const std::vector<uint8_t*>& filte
         }
         std::unique_ptr<RecordGuard> guardTopkSync(new RecordGuard("AggrAndTopK_TopK_sync"));
         ret = aclrtSynchronizeStream(stream);
-        // Every side stream is waited on and handed back: a kernel on one still reads and writes
-        // blocks released below.
+        // Drain side streams before releasing their device buffers.
         for (aclrtStream side : sideStreams) {
             const aclError sideRet = aclrtSynchronizeStream(side);
             if (sideRet != ACL_SUCCESS) {
@@ -785,19 +773,6 @@ bool ResultAggregator::AggrAndTopK(uint8_t* filterResultInDevice, uint8_t* docSc
     return AggrAndTopKExtract(dr, fullRecallResult);
 }
 
-bool ResultAggregator::AggregatorResultFill(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
-                                            uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice,
-                                            uint8_t* hostTOPKResult, uint8_t* hostDocLocation, uint32_t effectiveCount,
-                                            uint32_t effectiveCountSmaller,
-                                            std::shared_ptr<FullRecallResult>& fullRecallResult) {
-    if (!AggregatorResultFillD2H(docScoreInDevice, docLocationInDeviceResult, resultNextInDevice,
-                                 resultLocationNextInDevice, hostTOPKResult, hostDocLocation, effectiveCount,
-                                 effectiveCountSmaller))
-        return false;
-    return AggregatorResultFillExtract(hostTOPKResult, hostDocLocation, effectiveCount, effectiveCountSmaller,
-                                       fullRecallResult);
-}
-
 bool ResultAggregator::AggregatorResultFillD2H(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
                                                uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice,
                                                uint8_t* hostTOPKResult, uint8_t* hostDocLocation,
@@ -851,8 +826,6 @@ bool ResultAggregator::AggregatorResultFillExtract(uint8_t* hostTOPKResult, uint
     const float* scorePtr = reinterpret_cast<const float*>(hostTOPKResult);
     const uint32_t* locationPtr = reinterpret_cast<const uint32_t*>(hostDocLocation);
     uint32_t count = std::min(effectiveCountSum, m_topK);
-    // Diagnostic for the invalid-ldocid corruption: a tail index means the D2H copied more than
-    // the kernel wrote, an interior one means the kernel paired a score with a garbage location.
     auto reportBadLoc = [&](uint32_t idx, uint32_t loc) {
         float locF;
         std::memcpy(&locF, &loc, sizeof(locF));

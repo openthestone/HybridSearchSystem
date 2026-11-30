@@ -6,9 +6,7 @@
 #include <vector>
 #include "acl/acl.h"
 #include "src/utils/env_switch.h"
-#include "configuration/develop_configuration.h"
 #include "utils/logger.h"
-#include "src/full_recall/core/constant_definition.h"
 #include "src/full_recall/core/log_definition.h"
 #include "src/full_recall/core/full_recall_result.h"
 #include <atomic>
@@ -40,18 +38,18 @@ static inline bool PoolSmallH2dEnabled() {
 class GmMemoryPool {
    public:
     GmMemoryPool(GmPoolName name, uint32_t blockNum, uint32_t blockSize)
-        : m_name(name), m_defaultBlockNum(blockNum), m_defaultBlockSize(blockSize) {
-        if (m_defaultBlockSize == 0) {
+        : m_name(name), m_defaultBlockNum(blockNum) {
+        if (blockSize == 0) {
             return;
         }
         for (uint32_t i = 0; i < m_defaultBlockNum; ++i) {
             GmBlock block{m_name, nullptr, blockSize};
-            auto ret = aclrtMalloc((void**)&block.data, m_defaultBlockSize, ACL_MEM_MALLOC_HUGE_FIRST);
+            auto ret = aclrtMalloc((void**)&block.data, blockSize, ACL_MEM_MALLOC_HUGE_FIRST);
             if (ret != ACL_SUCCESS) {
                 LOG_ERROR("aclrtMalloc default block fail, error code is:" << ret);
                 continue;
             }
-            NoteAlloc(m_defaultBlockSize);
+            NoteAlloc(blockSize);
             m_freeList.emplace_back(block);
         }
     }
@@ -136,7 +134,6 @@ class GmMemoryPool {
    private:
     GmPoolName m_name;
     uint32_t m_defaultBlockNum;                     // number of preallocated blocks
-    uint32_t m_defaultBlockSize;                    // size of each block in bytes
     std::vector<NpuRetrieval::GmBlock> m_freeList;  // list of free blocks
     std::mutex m_mutex;                             // guards m_freeList
     std::atomic<uint32_t> m_maxSize{0};             // largest size ever requested; see PoolHighWaterEnabled

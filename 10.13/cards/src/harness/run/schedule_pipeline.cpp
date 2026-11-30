@@ -46,7 +46,7 @@ bool RunPipeline(RunContext& rc) {
                 NpuRetrieval::QueryNode* tree = BuildQueryNode(ast, FLAGS_posting_field, c.owned);
                 c.searcher->AddQuery(tree, rc.queries[q % rc.Q], rc.topks[q]);
             }
-            c.ok = c.searcher->BatchSearchDevice(FLAGS_vec_field, /*isMultiShard=*/true, c.deviceResults) ? 1 : 0;
+            c.ok = c.searcher->BatchSearchDevice(FLAGS_vec_field, c.deviceResults) ? 1 : 0;
             if (!c.ok)
                 pipeFailed = true;
         };
@@ -63,8 +63,13 @@ bool RunPipeline(RunContext& rc) {
             ShardCtx& c = ctx[buf][s];
             if (!c.ok || !c.searcher)
                 continue;
-            c.searcher->BatchSearchExtract(c.deviceResults, c.shardResults, /*isMultiShard=*/true);
+            if (!c.searcher->BatchSearchExtract(c.deviceResults, c.shardResults, /*isMultiShard=*/true)) {
+                c.ok = 0;
+                pipeFailed = true;
+            }
         }
+        if (pipeFailed)
+            return;  // never merge partial or stale results from a failed stage
         std::vector<size_t> pos(rc.nShards), lim(rc.nShards);
         for (size_t q = start; q < end; ++q) {
             const size_t j = q - start;
@@ -97,8 +102,12 @@ bool RunPipeline(RunContext& rc) {
         }
     };
 
-    for (int w = 0; w < std::max(0, FLAGS_warmup) && rc.nq > 0; ++w)
-        rc.RunBatch(0, std::min(rc.nq, rc.bs), /*record=*/false);
+    for (int w = 0; w < std::max(0, FLAGS_warmup) && rc.nq > 0; ++w) {
+        if (!rc.RunBatch(0, std::min(rc.nq, rc.bs), /*record=*/false)) {
+            LOG_ERROR("pipeline warmup failed");
+            return false;
+        }
+    }
 
     const size_t numBatches = (rc.nq + rc.bs - 1) / rc.bs;
     std::vector<double> devMs(numBatches, 0.0), extMs(numBatches, 0.0);
@@ -128,7 +137,13 @@ bool RunPipeline(RunContext& rc) {
         extractStage(static_cast<int>(static_cast<size_t>(prev) & 1), ps, pe);
         extMs[prev] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - e0).count();
     }
-    rc.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (pipeFailed) {
+        LOG_ERROR("pipeline final extract stage failed");
+        return false;
+    }
+    const auto pipelineEnd = std::chrono::steady_clock::now();
+    rc.wallMs = std::chrono::duration<double, std::milli>(pipelineEnd - t0).count();
+    rc.RecordQueryWindow(t0, pipelineEnd);
     for (size_t n = 0; n < numBatches; ++n) {
         const size_t start = n * rc.bs, end = std::min(rc.nq, start + rc.bs);
         const double lat = devMs[n] + extMs[n];
@@ -137,7 +152,7 @@ bool RunPipeline(RunContext& rc) {
             rc.latencies_ms.push_back(lat);
         }
     }
-    return true;
+    return !pipeFailed;
 }
 
 }  // namespace npur_harness

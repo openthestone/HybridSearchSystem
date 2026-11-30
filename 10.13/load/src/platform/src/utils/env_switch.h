@@ -23,15 +23,7 @@ inline bool On(const char* name) {
     return v != nullptr && v[0] == '1';
 }
 
-// Default OFF; only the exact string "1". Differs from On() only on values like "10" -- two
-// sites were written this way and run.sh never emits such a value, so folding them into On() is
-// safe the moment someone wants to; until then the parse is preserved.
-inline bool OnExact(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && std::strcmp(v, "1") == 0;
-}
-
-// Default ON; off only on the exact string "0". See OnExact() for why this is separate.
+// Default ON; off only on the exact string "0".
 inline bool OnByDefaultExact(const char* name) {
     const char* v = std::getenv(name);
     return v == nullptr || std::strcmp(v, "0") != 0;

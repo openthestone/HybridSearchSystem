@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-#include <unordered_map>
 #include <fstream>
 
 namespace NpuRetrieval {
@@ -32,12 +31,6 @@ class DocIdMapping {
         return m_gDocIds.size();
     }
 
-    std::string GetSDocId(uint32_t lDocId) const;
-
-    bool GetLDocId(uint64_t gDocId, uint32_t& lDocid) const;
-
-    bool GetLDocId(const std::string& sDocId, uint32_t& lDocid) const;
-
    private:
     bool ResolveIdMappingDir(std::string& realInputDir);
     void WarmGDocIds() const;
@@ -45,9 +38,6 @@ class DocIdMapping {
     bool ReadGdocidSegment(std::ifstream& ifs, uint32_t& ldocid);
     bool ReadSdocidSegment(std::ifstream& ifs, uint32_t segmentId, uint32_t& ldocid);
     std::vector<uint64_t> m_gDocIds;
-    std::vector<std::string> m_sDocIds;
-    std::unordered_map<uint64_t, uint32_t> m_gDocId2LDocId;
-    std::unordered_map<std::string, uint32_t> m_sDocId2LDocId;
     uint32_t m_version{};
     uint32_t m_segmentNum{};
     uint32_t m_docNum{};

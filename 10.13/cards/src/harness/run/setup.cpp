@@ -8,7 +8,7 @@
 
 #include "../host/cpu_affinity.h"
 #include "../query/query_io.h"
-#include "configuration/develop_configuration.h"
+#include "src/configuration/develop_configuration.h"
 #include "flags.h"
 #include "src/full_recall/retrieval/searcher/runtime/stream_manager.h"
 #include "src/utils/env_switch.h"
@@ -146,12 +146,12 @@ bool LoadRunInputs(RunInputs& out) {
     out.nq = (FLAGS_num_queries > 0) ? static_cast<size_t>(FLAGS_num_queries) : out.queries.size();
 
     if (!FLAGS_filter_file.empty()) {
-        if (!LoadFilters(FLAGS_filter_file, out.nq, FLAGS_filter_seed, out.filters))
+        if (!LoadFilters(FLAGS_filter_file, out.nq, FLAGS_filter_seed, out.filters, out.queries.size()))
             return false;
         out.haveFilters = true;
     }
     out.topks.assign(out.nq, static_cast<uint32_t>(FLAGS_topk));
-    if (!FLAGS_topk_file.empty() && !LoadTopKFile(FLAGS_topk_file, out.nq, out.topks))
+    if (!FLAGS_topk_file.empty() && !LoadTopKFile(FLAGS_topk_file, out.nq, out.topks, out.queries.size()))
         return false;
     return true;
 }

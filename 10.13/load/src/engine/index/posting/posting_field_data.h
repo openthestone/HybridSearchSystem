@@ -21,16 +21,10 @@ class SegmentBytes {
     char* data() {
         return m_data.get();
     }
-    const char* data() const {
-        return m_data.get();
-    }
     uint64_t size() const {
         return m_size;
     }
     char& operator[](uint64_t i) {
-        return m_data[i];
-    }
-    const char& operator[](uint64_t i) const {
         return m_data[i];
     }
 
@@ -41,9 +35,9 @@ class SegmentBytes {
 
 class PostingFieldData {
    public:
-    explicit PostingFieldData(uint32_t segmentNum, uint32_t docNum, uint32_t docNumPerSegment,
+    explicit PostingFieldData(uint32_t segmentNum, uint32_t docNumPerSegment,
                               const std::string& fieldName)
-        : m_segmentNum(segmentNum), m_docNum(docNum), m_docNumPerSegment{docNumPerSegment}, m_fieldName{fieldName} {}
+        : m_segmentNum(segmentNum), m_docNumPerSegment{docNumPerSegment}, m_fieldName{fieldName} {}
 
     ~PostingFieldData() {
         if (m_devicePostingData != nullptr) {
@@ -91,7 +85,6 @@ class PostingFieldData {
     // Load-time attribution, summed across this field's segments; see AddSegment.
     long long m_dictUs{0};     // per-token dictionary walk
     long long m_bulkUs{0};     // the one bulk read of the postings region
-    uint64_t m_tokenTotal{0};  // token entries walked, to size the per-token cost
    public:
     long long DictUs() const {
         return m_dictUs;
@@ -99,14 +92,10 @@ class PostingFieldData {
     long long BulkUs() const {
         return m_bulkUs;
     }
-    uint64_t TokenTotal() const {
-        return m_tokenTotal;
-    }
 
    private:
     uint8_t* m_devicePostingData{};
     uint32_t m_segmentNum{};
-    uint32_t m_docNum{};
     uint32_t m_docNumPerSegment{};
     std::string m_fieldName;
     bool m_isMatrixCodec{};

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一次性准备：转查询 + 建索引 + 建召回参考缓存，然后把三份代码都编好。
+# 一次性准备：cards 转查询/建索引/真值，load 编译检索与加压程序，index 编译加载测试。
 # 产物全部落在共用的数据目录，三项验收共用；跑完三个入口就能直接跑，不用再加 COMPILE=1。
 #
 #   ./setup.sh                 切 2 份分片（三项验收都是每组 2 张卡，2 份就够）
@@ -9,7 +9,7 @@
 #   BASELINE=0 ./setup.sh      跳过未压缩基线索引（index.sh 的对照档就没得比了）
 #   ./setup.sh COMPILE_ONLY=1  只重编三份代码，不碰索引和缓存（改过 C++ 后用这个）
 #
-# 用 cards 那份的代码建（三份由 tools/release_sync.sh 复制而来，内容相同）。
+# 三项测试按职责独立构建；共享由 cards 生成的数据、索引与召回参考缓存。
 set -uo pipefail
 unset PREPARE
 # setup 总会在建库阶段编译 cards，避免继承的 COMPILE=1 提前触发单独编译。
@@ -41,7 +41,8 @@ prepare_third_party() {
     echo "[依赖] ${tp}${RAPIDJSON_INCLUDE_DIR:+    RapidJSON ${RAPIDJSON_INCLUDE_DIR}}"
 }
 
-prepare cards
+prepare cards "$@"
+set -- "${ENTRY_ARGS[@]}"
 prepare_third_party
 SHARDS="${SHARDS:-2}"
 
@@ -67,8 +68,8 @@ if (( COMPILE_ONLY )); then
         n=$((n + 1))
         echo
         printf '[%s/3] 编译 %s\n' "${n}" "${name}"
-        prepare "${name}"
-        ( cd "${COPY}" && tools/exp.sh compile ) || exit 1
+        prepare "${name}" "${BUILD_ARGS[@]}"
+        project_exp compile "${EXPLICIT_PATH_ARGS[@]}" || exit 1
     done
     echo
     echo "[完成] 三份代码已重新编译，索引和缓存没有改动。"
@@ -76,13 +77,13 @@ if (( COMPILE_ONLY )); then
 fi
 
 BASELINE="${BASELINE:-1}"
-BASELINE_INDEX="${DATA_ROOT}/runs/den0/work/index"
+BASELINE_INDEX="${RUNS_DIR}/den0/work/index"
 TOTAL=3
 (( BASELINE )) && TOTAL=4
 
 echo "[1/${TOTAL}] 编译 cards，转换数据，构建索引并生成召回缓存"
-( cd "${COPY}" && tools/exp.sh build COMPILE=1 SHARDS="${SHARDS}" RECALL_REF=1 \
-    ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} ) || exit 1
+project_exp build COMPILE=1 SHARDS="${SHARDS}" RECALL_REF=1 \
+    ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} || exit 1
 
 step=1
 if (( BASELINE )); then
@@ -94,8 +95,9 @@ if (( BASELINE )); then
     else
         # CONVERT_QUERY=0 是死规矩：上一步已经转过查询了，再转一次会刷新 queries.fvecs
         # 的 mtime，把刚建好的召回缓存指纹作废。
-        ( cd "${COPY}" && tools/exp.sh build SHARDS="${SHARDS}" DENSITY_THRESHOLD=0 \
-            CONVERT_QUERY=0 $( (( FORCE_ALL )) && echo FORCE=1 ) ) || exit 1
+        project_exp build "${EXPLICIT_PATH_ARGS[@]}" \
+            WORK_DIR="${RUNS_DIR}/den0/work" SHARDS="${SHARDS}" DENSITY_THRESHOLD=0 \
+            CONVERT_QUERY=0 $( (( FORCE_ALL )) && echo FORCE=1 ) || exit 1
     fi
 fi
 
@@ -103,8 +105,8 @@ for name in load index; do
     step=$((step + 1))
     echo
     printf '[%s/%s] 编译 %s\n' "${step}" "${TOTAL}" "${name}"
-    prepare "${name}"
-    ( cd "${COPY}" && tools/exp.sh compile ) || exit 1
+    prepare "${name}" "${BUILD_ARGS[@]}"
+    project_exp compile "${EXPLICIT_PATH_ARGS[@]}" || exit 1
 done
 
 echo

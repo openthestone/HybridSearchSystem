@@ -1,4 +1,3 @@
-#include <gflags/gflags.h>
 #include "inverted_builder.h"
 #include <filesystem>
 #include "src/utils/logger.h"
@@ -10,7 +9,6 @@
 #include "src/full_recall/core/hash/hash.h"
 #include "src/workflow/async/executor.h"
 
-DECLARE_bool(build_from_memory);
 namespace NpuRetrieval {
 namespace {
 // Terms may arrive as uint32/uint64 numbers or as raw strings depending on the field.
@@ -106,19 +104,12 @@ bool InvertedBuilder::ConsumeDoc(const std::string& byteDataBuffer, uint32_t ldo
     return ExtractTokens(section, ldocid, tokenMap);
 }
 
-bool InvertedBuilder::ConsumeDoc(const uint8_t* data, size_t dataSize, uint32_t ldocid, TokenPostings& tokenMap) {
-    Building::Section section;
-    if (!section.ParseFromArray(data, dataSize)) {
-        LOG_ERROR("parse inverted section fail from memory array");
-        return false;
-    }
-    return ExtractTokens(section, ldocid, tokenMap);
-}
 
-bool InvertedBuilder::BuildField(const std::string& inputKey, uint32_t segIdx,
+
+bool InvertedBuilder::BuildField(const std::string& inputKey,
                                  const std::unordered_map<uint64_t, uint32_t>& gdocid2ldocid,
                                  const Building::SectionInvertedInfo& invertedInfo, const std::string& outputFileName) {
-    LOG_INFO("inverted builder start, key:" << inputKey << " mode:" << (FLAGS_build_from_memory ? "Memory" : "File"));
+    LOG_INFO("inverted builder start, key:" << inputKey);
     std::ofstream invertedOutputFile(outputFileName, std::ios::binary | std::ios::out);
     if (!invertedOutputFile.is_open()) {
         LOG_ERROR("open output file failed, file:" << outputFileName);
@@ -133,32 +124,18 @@ bool InvertedBuilder::BuildField(const std::string& inputKey, uint32_t segIdx,
     }
     m_headerLength = static_cast<uint32_t>(invertedOutputFile.tellp());
 
-    // Reads either from the on-disk section file or from the in-memory streaming buffer.
+    // Read the converted on-disk section records.
     TokenPostings tokenMap;
-    bool ret = false;
-    if (FLAGS_build_from_memory) {
-        ret = ReadAndDoTaskFromMemory(
-            inputKey, segIdx,
-            [this, &gdocid2ldocid, &tokenMap](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
-                                              const uint8_t* data, size_t dataSize) -> bool {
-                if (gdocid2ldocid.find(gdocid) == gdocid2ldocid.end()) {
-                    LOG_ERROR("invalid gdocid:" << gdocid << " docCount:" << docCount);
-                    return false;
-                }
-                return ConsumeDoc(data, dataSize, localDocid, tokenMap);
-            });
-    } else {
-        ret =
-            ReadAndDoTask(inputKey,
-                          [this, &gdocid2ldocid, &tokenMap](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
-                                                            const std::string& byteDataBuffer) -> bool {
-                              if (gdocid2ldocid.find(gdocid) == gdocid2ldocid.end()) {
-                                  LOG_ERROR("invalid gdocid:" << gdocid << " docCount:" << docCount);
-                                  return false;
-                              }
-                              return ConsumeDoc(byteDataBuffer, localDocid, tokenMap);
-                          });
-    }
+    const bool ret =
+        ReadAndDoTask(inputKey,
+                      [this, &gdocid2ldocid, &tokenMap](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
+                                                        const std::string& byteDataBuffer) -> bool {
+                          if (gdocid2ldocid.find(gdocid) == gdocid2ldocid.end()) {
+                              LOG_ERROR("invalid gdocid:" << gdocid << " docCount:" << docCount);
+                              return false;
+                          }
+                          return ConsumeDoc(byteDataBuffer, localDocid, tokenMap);
+                      });
     if (!ret) {
         LOG_ERROR("Read task failed");
         invertedOutputFile.close();
@@ -258,8 +235,7 @@ bool InvertedBuilder::Build(NpuRetrieval::BuilderSchema& schema, const std::stri
         return true;
     }
     std::shared_ptr<Executor> executor = CreateExecutor();
-    auto logContext = std::make_shared<LogContext>();
-    auto asyncContext = executor->CreateExecuteContext(*logContext);
+    auto asyncContext = executor->CreateExecuteContext();
 
     for (const auto& oneField : fields) {
         asyncContext->AddTask(
@@ -269,10 +245,10 @@ bool InvertedBuilder::Build(NpuRetrieval::BuilderSchema& schema, const std::stri
                     return ErrorCode::ResultType::FAIL;
                 }
                 std::string inputKey = oneField.first;
-                if (!FLAGS_build_from_memory && !ResolveInputPath(inputDir, oneField.first, segmentid, inputKey)) {
+                if (!ResolveInputPath(inputDir, oneField.first, segmentid, inputKey)) {
                     return ErrorCode::ResultType::FAIL;
                 }
-                if (!BuildField(inputKey, segmentid, gdocid2ldocid, oneField.second, outputFilePath)) {
+                if (!BuildField(inputKey, gdocid2ldocid, oneField.second, outputFilePath)) {
                     return ErrorCode::ResultType::FAIL;
                 }
                 return ErrorCode::ResultType::SUCCESS;

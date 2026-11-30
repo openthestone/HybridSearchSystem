@@ -1,7 +1,7 @@
 /*
  * Stub for NpuRetrieval `src/utils/string_util.h`.
  *
- * `engine/` uses two helpers (in data_table.cpp / data_table_repository.cpp):
+ * `engine/` uses two helpers (in data_table.cpp):
  *   void StringSplit(const std::string& s, char delim, std::vector<std::string>& out);
  *   bool StringToNumber(const std::string& s, T& out);   // template
  */

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <iostream>
 #include <shared_mutex>
 #include <vector>
 #include "src/full_recall/index/data_table.h"
@@ -11,12 +10,8 @@ enum class QueryNodeType {
     OrNode,
     NotNode,
     TermNode,
-    TermsNode,
-    OrTermsNode,
-    ConjunctionNode,
 };
 enum FilterOpType : uint32_t {
-    CONJUNCTION = 0,
     AND = 1,
     OR = 2,
     NOT = 3,
@@ -47,8 +42,6 @@ class QueryNode {
         return m_children.size();
     }
 
-    void PrintTree(uint32_t indent = 0) const;
-
     mutable std::shared_mutex m_adjustNodeMutex;  // read-write lock
     volatile bool m_isAdjustNodeDone = false;
 
@@ -56,10 +49,4 @@ class QueryNode {
     std::vector<std::unique_ptr<QueryNode>> m_children;
 };
 
-class QueryLeafNode : public QueryNode {
-   public:
-    virtual bool AppendPostings(const DataTable& dataTable, std::vector<std::vector<uint8_t>*>& postingTypes,
-                                std::vector<std::vector<uint16_t>*>& postingWeights,
-                                std::vector<std::vector<uint8_t*>*>& postingDeviceAddrs) const = 0;
-};
 }  // namespace NpuRetrieval

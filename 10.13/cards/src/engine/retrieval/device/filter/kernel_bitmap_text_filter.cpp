@@ -2,7 +2,6 @@
 #include "filter_and_op.h"
 #include "filter_or_op.h"
 #include "filter_not_op.h"
-#include "filter_conjunction_op.h"
 #include "bitlist_to_set.h"
 
 /*
@@ -21,9 +20,10 @@ extern "C" __global__ __aicore__ void PostingBitListToSet(GM_ADDR postings, uint
                                                           uint32_t tailLength, uint32_t clearSparse, uint32_t ablate,
                                                           uint32_t useScatter) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);  // set the default kernel type to pure AIV
+    // Reserved zero arguments retain the generated launch ABI after diagnostic removal.
+    (void)ablate;
+    (void)useScatter;
     int64_t blockIdx = AscendC::GetBlockIdx();
-    int64_t blockNum = AscendC::GetBlockNum();
-    DEBUG_LOG("======blockIdx%d, blockNum:%d\n", blockIdx, blockNum);
     uint32_t beginIdx = 0;
     uint32_t endIdx = 0;
     if (blockIdx < formerNum) {
@@ -37,8 +37,7 @@ extern "C" __global__ __aicore__ void PostingBitListToSet(GM_ADDR postings, uint
     }
     AscendC::TPipe pipe;
     BitlistToSet converter;
-    converter.Init(&pipe, postings, byteSizePerSegment, maxPostingLength, resultPostings, beginIdx, endIdx, clearSparse,
-                   ablate, useScatter);
+    converter.Init(&pipe, postings, byteSizePerSegment, maxPostingLength, resultPostings, beginIdx, endIdx, clearSparse);
     converter.Process();
 }
 
@@ -62,7 +61,6 @@ extern "C" __global__ __aicore__ void BitmapTextFilter(GM_ADDR postings, GM_ADDR
     const uint32_t& exprLen = context.exprLen;
     const uint32_t& opNum = context.opNum;
     const uint32_t& filterFlags = context.flags;
-    uint32_t segmentPostingSize = postingNum * sizeof(uint16_t*);
     uint32_t maxResultStackSize = opNum * segmentLength;  // number of u16 elements
     AscendC::GlobalTensor<uint32_t> postOrderExprGm;
     postOrderExprGm.SetGlobalBuffer((__gm__ uint32_t*)postOrderExpr, exprLen);
@@ -76,7 +74,6 @@ extern "C" __global__ __aicore__ void BitmapTextFilter(GM_ADDR postings, GM_ADDR
         uint32_t stackIdx = 0;
         AscendC::GlobalTensor<uint16_t> curResultStack;
         curResultStack.SetGlobalBuffer((__gm__ uint16_t*)resultStack + maxResultStackSize * segIdx, maxResultStackSize);
-        DEBUG_LOG("===curResultStack size:%d\n", curResultStack.GetSize());
         AscendC::GlobalTensor<uint16_t> resultGm;
         resultGm.SetGlobalBuffer((__gm__ uint16_t*)result + segmentLength * segIdx, segmentLength);
         uint32_t opCnt = 0;
@@ -85,13 +82,7 @@ extern "C" __global__ __aicore__ void BitmapTextFilter(GM_ADDR postings, GM_ADDR
             // whether this is the last op; if so, the result is copied directly to result instead of the stack
             bool isfinalOp = (opCnt == (opNum - 1));
             AscendC::TPipe pipe;
-            if (opType == FilterOpType::CONJUNCTION) {
-                FilterConjunctionOp conjunctionOp;
-                exprIdx +=
-                    conjunctionOp.Init(&pipe, postingsGm, postingsGmOffset, segmentLength, postOrderExprGm[exprIdx + 1],
-                                       tileNum, curResultStack, stackIdx, isfinalOp, resultGm);
-                conjunctionOp.Process();
-            } else if (opType == FilterOpType::AND) {
+            if (opType == FilterOpType::AND) {
                 FilterAndOp andOp;
                 exprIdx += andOp.Init(&pipe, postingsGm, postingsGmOffset, segmentLength, postOrderExprGm[exprIdx + 1],
                                       tileNum, curResultStack, stackIdx, isfinalOp, resultGm);
@@ -107,13 +98,10 @@ extern "C" __global__ __aicore__ void BitmapTextFilter(GM_ADDR postings, GM_ADDR
                                       tileNum, curResultStack, stackIdx, isfinalOp, resultGm);
                 notOp.Process();
             } else {
-                ERROR_LOG("[ERROR] invalid opType:%d", opType);
                 break;
             }
             opCnt += 1;
         }
-        DEBUG_LOG("[INFO] after Filter, res: seg[%d]:\n", segIdx);
-        DEBUG_DUMP_TENSOR(resultGm, 999, segmentLength);  // 999 is the log dump marker
         segIdx += blockNum;
     }
 }

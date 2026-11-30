@@ -10,10 +10,7 @@ namespace NpuRetrieval {
 bool PostingData::ResolveFieldDir(const std::string& fieldName, std::string& realInputDir) {
     // input directory
     std::string fieldDir = m_dataDir + "/" + fieldName;
-    if (!GetRealFilePath(fieldDir, realInputDir)) {
-        LOG_ERROR("GetRealFilePath of field:" << fieldName << " failed.");
-        return false;
-    }
+    GetRealFilePath(fieldDir, realInputDir);
     std::error_code ec;
     if (!std::filesystem::exists(realInputDir, ec) || !std::filesystem::is_directory(realInputDir, ec)) {
         LOG_ERROR("fieldDir path not exists or is not a directory. file path:" << realInputDir);
@@ -43,8 +40,6 @@ bool PostingData::AddFieldData(const std::string& fieldName) {
         return false;
     }
     auto fieldData = std::make_unique<PostingFieldData>(m_segmentNum, m_docNum, m_docNumPerSegment, fieldName);
-    // Same split as the vector path, for the same reason.
-    auto readT0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < m_segmentNum; i++) {
         std::string filePath;
         if (!ResolveSegmentPath(fieldDir, fieldName, i, filePath)) {
@@ -60,8 +55,6 @@ bool PostingData::AddFieldData(const std::string& fieldName) {
             return false;
         }
     }
-    const long long readMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readT0).count();
     auto upT0 = std::chrono::steady_clock::now();
     if (!fieldData->FinishAdd()) {
         LOG_ERROR("posting data finish add failed, fieldName:" << fieldName);
@@ -69,11 +62,9 @@ bool PostingData::AddFieldData(const std::string& fieldName) {
     }
     const long long uploadMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - upT0).count();
-    m_loadReadMs += readMs;
     m_loadDictMs += fieldData->DictUs() / 1000;
     m_loadBulkMs += fieldData->BulkUs() / 1000;
     m_loadH2dMs += uploadMs;
-    m_loadTokens += fieldData->TokenTotal();
     m_fields[fieldName] = std::move(fieldData);
     return true;
 }

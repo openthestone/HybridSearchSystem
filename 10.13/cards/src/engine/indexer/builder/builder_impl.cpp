@@ -1,4 +1,3 @@
-#include <gflags/gflags.h>
 #include "builder_impl.h"
 #include <atomic>
 #include <chrono>
@@ -9,14 +8,11 @@
 #include "src/full_recall/indexer/builder/segment/vector_builder.h"
 #include "src/full_recall/indexer/builder/segment/inverted_builder.h"
 #include "src/full_recall/indexer/builder/meta_builder.h"
-#include "stream_input.h"
-#include "src/full_recall/indexer/file/memory_data_manager.h"
 #include "src/full_recall/indexer/schema/builder_schema.h"
 #include "src/utils/file_manager.h"
 #include "src/utils/logger.h"
 #include "src/workflow/async/executor.h"
 
-DECLARE_bool(build_from_memory);
 
 namespace NpuRetrieval {
 namespace {
@@ -35,19 +31,13 @@ bool EnsureDir(const std::string& dir) {
 
 bool ResolveIoPaths(const std::string& inputDir, const std::string& outputDir, std::string& realInputDir,
                     std::string& realOutputDir) {
-    if (!GetRealFilePath(inputDir, realInputDir)) {
-        LOG_ERROR("resolve input path failed:" << inputDir);
-        return false;
-    }
+    GetRealFilePath(inputDir, realInputDir);
     std::error_code ec;
     if (!std::filesystem::exists(realInputDir, ec)) {
         LOG_ERROR("input path not exists. file path:" << realInputDir);
         return false;
     }
-    if (!GetRealFilePath(outputDir, realOutputDir)) {
-        LOG_ERROR("resolve output path failed:" << outputDir);
-        return false;
-    }
+    GetRealFilePath(outputDir, realOutputDir);
     return EnsureDir(realOutputDir);
 }
 
@@ -130,15 +120,10 @@ bool BuildSegment(uint32_t segIdx, BuilderSchema& schema, const std::string& dat
 }  // namespace
 
 /*
- * dataDir: root path of the input shard (or socket list in streaming mode)
+ * dataDir: root path of the converted on-disk input shard
  * indexOutputDir: root path of the output shard
  */
 bool Build(const std::string& schema, uint32_t shardId, const std::string& dataDir, const std::string& indexOutputDir) {
-    const int bthreadRet = bthread_setconcurrency(20);  // cap concurrent bthreads at 20
-    if (bthreadRet != 0) {
-        LOG_ERROR("Failed to set bthread concurrency, ret:" << bthreadRet);
-        return false;
-    }
     LOG_INFO("build start, shard is:" << shardId);
 
     BuilderSchema builderSchema;
@@ -149,12 +134,7 @@ bool Build(const std::string& schema, uint32_t shardId, const std::string& dataD
 
     std::string realInputDir;
     std::string realOutputDir;
-    if (FLAGS_build_from_memory) {
-        if (!GetRealFilePath(indexOutputDir, realOutputDir) || !EnsureDir(realOutputDir)) {
-            LOG_ERROR("prepare output directory failed: " << indexOutputDir);
-            return false;
-        }
-    } else if (!ResolveIoPaths(dataDir, indexOutputDir, realInputDir, realOutputDir)) {
+    if (!ResolveIoPaths(dataDir, indexOutputDir, realInputDir, realOutputDir)) {
         LOG_ERROR("resolve io paths fail");
         return false;
     }
@@ -163,23 +143,18 @@ bool Build(const std::string& schema, uint32_t shardId, const std::string& dataD
         LOG_ERROR("PrepareOutputDirs failed");
         return false;
     }
-    if (!LoadStreamingDataIfNeeded(dataDir)) {
-        return false;
-    }
 
-    const std::string buildInputDir = FLAGS_build_from_memory ? "" : realInputDir;
     const uint32_t segmentNum = builderSchema.GetSegmentNum();
 
     std::shared_ptr<Executor> executor = CreateExecutor();
-    LogContext logContext;
-    auto asyncContext = executor->CreateExecuteContext(logContext);
+    auto asyncContext = executor->CreateExecuteContext();
     std::mutex docNumMutex;
     uint32_t totalDocNum = 0;
     const auto segPhaseT0 = std::chrono::steady_clock::now();
     for (uint32_t segIdx = 0; segIdx < segmentNum; segIdx++) {
         asyncContext->AddTask([&, segIdx]() -> ErrorCode::ResultType {
             uint32_t segDocNum = 0;
-            if (!BuildSegment(segIdx, builderSchema, buildInputDir, realOutputDir, segDocNum)) {
+            if (!BuildSegment(segIdx, builderSchema, realInputDir, realOutputDir, segDocNum)) {
                 LOG_ERROR("segment[" << segIdx << "] build failed");
                 return ErrorCode::ResultType::FAIL;
             }
@@ -211,9 +186,6 @@ bool Build(const std::string& schema, uint32_t shardId, const std::string& dataD
         std::fflush(stdout);
     }
 
-    if (FLAGS_build_from_memory) {
-        MemoryDataManager::Instance()->Clear();
-    }
     if (!ok) {
         LOG_ERROR("build failed");
         return false;

@@ -44,6 +44,7 @@ DECLARE_string(topk_file);
 DECLARE_string(dataset_hw);
 DECLARE_int32(recall_queries);
 DECLARE_uint64(cpu_doc_offset);
+DECLARE_double(min_recall);
 DECLARE_bool(recall_fp32);
 DECLARE_string(recall_ref_file);
 DECLARE_int32(recall_ref_threads);

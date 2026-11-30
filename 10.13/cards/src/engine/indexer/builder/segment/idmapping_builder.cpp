@@ -1,11 +1,9 @@
-#include <gflags/gflags.h>
 #include "idmapping_builder.h"
 #include "src/utils/logger.h"
 #include "src/full_recall/indexer/file/file_writer.h"
 #include "src/full_recall/indexer/file/file_reader.h"
 #include "src/utils/file_manager.h"
 
-DECLARE_bool(build_from_memory);
 namespace NpuRetrieval {
 
 std::string IDMappingBuilder::BuildHeaderExtension() {
@@ -82,7 +80,7 @@ bool IDMappingBuilder::WriteDocId(uint32_t docCount, uint32_t ldocid, GlobalDocI
 bool IDMappingBuilder::Build(BuilderSchema& schema, const std::string& inputPath, uint32_t segmentid,
                              const std::string& outputPath) {
     LOG_INFO("ID mapping builder start, segment:" << segmentid
-                                                  << "mode:" << (FLAGS_build_from_memory ? "Memory" : "File"));
+                                                  << "mode:File");
     m_isSdocid = schema.GetDocid().isSdocid;
     m_version = schema.GetVersion();
     const std::string& fieldName = schema.GetDocid().name;
@@ -103,36 +101,22 @@ bool IDMappingBuilder::Build(BuilderSchema& schema, const std::string& inputPath
         return false;
     }
 
-    bool ret = false;
-    if (FLAGS_build_from_memory) {
-        ret =
-            ReadAndDoTaskFromMemory(fieldName, segmentid,
-                                    [this, &idMappingFile](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
-                                                           const uint8_t* data, size_t dataSize) -> bool {
-                                        if (!WriteDocId(docCount, localDocid, gdocid, data, dataSize, idMappingFile)) {
-                                            LOG_ERROR("WriteDocId fail");
-                                            return false;
-                                        }
-                                        return true;
-                                    });
-    } else {
-        std::string inputDocidFile;
-        if (!ResolveInputPath(inputPath, fieldName, segmentid, inputDocidFile)) {
-            idMappingFile.close();
-            return false;
-        }
-        ret = ReadAndDoTask(
-            inputDocidFile,
-            [this, &idMappingFile](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
-                                   const std::string& byteDataBuffer) -> bool {
-                if (!WriteDocId(docCount, localDocid, gdocid, reinterpret_cast<const uint8_t*>(byteDataBuffer.data()),
-                                byteDataBuffer.length(), idMappingFile)) {
-                    LOG_ERROR("WriteDocId fail");
-                    return false;
-                }
-                return true;
-            });
+    std::string inputDocidFile;
+    if (!ResolveInputPath(inputPath, fieldName, segmentid, inputDocidFile)) {
+        idMappingFile.close();
+        return false;
     }
+    const bool ret = ReadAndDoTask(
+        inputDocidFile,
+        [this, &idMappingFile](GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount,
+                               const std::string& byteDataBuffer) -> bool {
+            if (!WriteDocId(docCount, localDocid, gdocid, reinterpret_cast<const uint8_t*>(byteDataBuffer.data()),
+                            byteDataBuffer.length(), idMappingFile)) {
+                LOG_ERROR("WriteDocId fail");
+                return false;
+            }
+            return true;
+        });
     if (!ret) {
         LOG_ERROR("ReadAndDoTask fail");
         idMappingFile.close();

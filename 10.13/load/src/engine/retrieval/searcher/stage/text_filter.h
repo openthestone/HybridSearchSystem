@@ -8,7 +8,6 @@
 #include "src/full_recall/retrieval/device/device_common_external.h"
 #include "src/full_recall/retrieval/query/query_node.h"
 #include "src/full_recall/index/data_table.h"
-#include "configuration/develop_configuration.h"
 #include "../runtime/gm_memory_manager.h"
 #include "src/workflow/async/executor.h"
 
@@ -140,12 +139,7 @@ class TextFilter {
                               uint32_t& numInStack);
     bool CheckPostExprAndOrNode(const std::vector<uint32_t>& postExpr, uint32_t& idx, uint32_t& postingRemained,
                                 uint32_t& numInStack);
-    bool CheckPostExprConjNode(const std::vector<uint32_t>& postExpr, uint32_t& idx, uint32_t& postingRemained,
-                               uint32_t& numInStack);
 
-    void PrintDevicePostings(uint8_t*& devicePostings, size_t postingsByteSize, uint32_t postingsNum,
-                             uint32_t segmentsNum, std::vector<uint8_t*> postings);
-    void PrintFilterRes(const uint8_t* resultInDevice);
 
    private:
     const int32_t m_deviceId{};

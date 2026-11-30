@@ -21,8 +21,12 @@
 namespace npur_harness {
 
 bool RunSerial(RunContext& rc) {
-    for (int w = 0; w < std::max(0, FLAGS_warmup) && rc.nq > 0; ++w)
-        rc.RunBatch(0, std::min(rc.nq, rc.bs), /*record=*/false);
+    for (int w = 0; w < std::max(0, FLAGS_warmup) && rc.nq > 0; ++w) {
+        if (!rc.RunBatch(0, std::min(rc.nq, rc.bs), /*record=*/false)) {
+            LOG_ERROR("serial warmup failed");
+            return false;
+        }
+    }
 
     rc.paceT0 = std::chrono::steady_clock::now();  // arrival clock origin: query 0 is offered now
     const auto serialT0 = rc.paceT0;
@@ -46,7 +50,9 @@ bool RunSerial(RunContext& rc) {
             rc.perQueryMs[start + k] = ms;
         }
     }
-    rc.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - serialT0).count();
+    const auto serialEnd = std::chrono::steady_clock::now();
+    rc.wallMs = std::chrono::duration<double, std::milli>(serialEnd - serialT0).count();
+    rc.RecordQueryWindow(serialT0, serialEnd);
     return true;
 }
 

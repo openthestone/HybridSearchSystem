@@ -1,27 +1,29 @@
-# port/tests — host-side unit tests
+# cards host regressions
 
-Pure C++17 tests for the correctness-critical, NPU-independent code the port
-layer adds. No CANN / protobuf / NPU needed, so they run on the local dev box
-**and** the server.
+Run from the `cards` directory with a C++17 compiler and Python 3. These tests
+do not require CANN, Protobuf libraries or an NPU.
 
 ```bash
-bash port/tests/run_tests.sh          # builds + runs all; exits non-zero on failure
+bash src/tests/run_tests.sh
+python3 -B src/tests/test_harness_correctness.py
+python3 -B src/tests/test_report.py
 ```
 
-## What's covered
+| Test | Coverage |
+|---|---|
+| `test_filter_expr` | Boolean parser precedence, malformed expressions, empty filters, tag-set/bitmap agreement and boundary tags. |
+| `test_query_io` | Headered/per-vector fvecs input and malformed/truncated input rejection. |
+| `test_dataset_hw` | HYDSET2 header, document offsets, tag bitmap and input bounds. |
+| `test_recall_ref` | FP16/FP32 CPU truth, tied scores, top-K limits and reference-cache migration. |
+| `test_filter_flat` | Optimized CPU filter evaluation compared with the parsed expression. |
+| `test_record_io` | Converter record envelopes decoded by the real builder reader, including binary payloads and IDs above 2^32. |
+| `test_harness_correctness.py` | Real query construction and serial/round-robin/groups/pipeline scheduling with a fake NPU boundary: TERM roots, filter alignment, warmup failure propagation and extraction completeness. |
+| `test_report.py` | Real report/reference logic: duplicate/out-of-range results, filter validity, insufficient hits, cache errors and nonzero corpus offsets. |
 
-| test | target | what it pins |
-|---|---|---|
-| `test_filter_expr` | [filter_expr.h](../harness/query/filter_expr.h) | parser precedence (NOT>AND>OR), parens, n-ary AND/OR, `NOT` of groups, empty=match-all, malformed→parse-error; and that the tag-set evaluator and the bitmap evaluator **always agree** (incl. boundary tags 0 / 63 / 64 / 35839). |
-| `test_query_io` | [query_io.h](../harness/query/query_io.h) | `.fvecs` loader: headered `[i32 rows][i32 dim][floats]` (hw_queries.fvecs) vs per-vector standard fvecs; dim=64; missing/truncated/too-small files don't crash. |
-| `test_record_io` | [record_io.h](../common/record_io.h) | the builder-input record envelope round-trips through new/'s **actual** `TianjiEngine::ReadAndDoTask` (compiled from `new/build/file/`): gdocid (incl. > 2³²) and payload bytes (incl. empty + binary/NUL) come back exactly. This locks the `fr_converter` → `fr_builder` on-disk contract to the real reader. |
+`tools/exp.sh` retains `latency`, `size`, `build`, `ref` and `compile`. The
+latency workflow supports `serial`, `groups`, `group_pipeline`, `pipeline`
+and `round_robin`; `run/cards.sh` scans card counts and batch sizes.
 
-## Notes / limits
-
-- These test the **host logic** (parsing, file formats, envelope). The NPU path
-  (MMad scoring, bitmap filter, TopK, aggregator) and the protobuf `Section`
-  encoding are validated on the server via the end-to-end run + the CPU
-  brute-force recall self-check in `fr_search` (see [../README.md](../README.md)).
-- The filter **semantics caveat** (new/ drops a term whose token is absent from
-  the index; the CPU reference treats an absent tag as false — they agree only on
-  a full-corpus index) is documented in `filter_expr.h` and the top-level TODO.
+Hardware kernels and actual NPU latency/recall still require the server run.
+The local scheduling tests validate host behavior with explicit fake device
+interfaces; they do not execute AscendC kernels.

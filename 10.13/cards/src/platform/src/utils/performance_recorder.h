@@ -5,7 +5,7 @@
  * scattered across the search path (22 sites). This stub records wall-clock
  * duration per stage tag; enable printing via env NPUR_PERF=1. Keeping it
  * lightweight avoids pulling in the real recorder infrastructure while still
- * being useful for the Phase 8 latency work.
+ * being useful for per-stage latency diagnostics.
  */
 #pragma once
 

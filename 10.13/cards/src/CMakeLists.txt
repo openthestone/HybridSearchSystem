@@ -1,19 +1,9 @@
-# =============================================================================
-# src/CMakeLists.txt — build the extracted `engine/` (NpuRetrieval full-recall)
-# path against local stubs, on a CANN/Ascend server. Route A (see ../TODO.md).
-#
-# This is the Phase 1 build skeleton + Phase 4 compile-probe driver. It is
-# written to be run ON THE NPU SERVER (needs CANN, protobuf, gflags). It cannot
-# be configured on the local dev box (no CANN). Expect to iterate a few rounds
-# on the server — items marked "SERVER-VERIFY" are the most likely to need
-# adjustment against the real toolkit layout.
-#
-# Usage:
-#   cmake -S src -B build \
-#         -DASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/ascend-toolkit/latest \
-#         -DSOC_VERSION=Ascend910B3
-#   cmake --build build -j
-# =============================================================================
+# cards builds the shared offline producers (fr_converter/fr_builder) and the
+# multi-card query benchmark (fr_search). setup.sh uses the producers for index
+# preparation; cards.sh uses fr_search for card-count/batch-size latency scans.
+# Requires a CANN/Ascend server, Protobuf, gflags and RapidJSON.
+# run.sh first builds the AscendC library with src/device/CMakeLists.txt, then
+# this host-only build imports it through NPUR_DEVICE_BUILD.
 cmake_minimum_required(VERSION 3.16)
 project(NpuRetrieval CXX)
 
@@ -26,7 +16,6 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---- options ---------------------------------------------------------------
-set(SOC_VERSION "Ascend910B3" CACHE STRING "Ascend SoC type")
 option(NPUR_BUILD_BUILDER "Build the offline index builder (needs rapidjson)" ON)
 option(NPUR_BUILD_SEARCH  "Build the search harness (needs src/harness/main.cpp)" ON)
 # Huawei CANN libs are typically built with the pre-C++11 libstdc++ ABI. If you
@@ -34,7 +23,7 @@ option(NPUR_BUILD_SEARCH  "Build the search harness (needs src/harness/main.cpp)
 # sure protobuf/gflags are built with the same ABI. (old/ links with ABI=0.)
 set(NPUR_GLIBCXX_ABI "1" CACHE STRING "_GLIBCXX_USE_CXX11_ABI value (0 or 1)")
 
-# ---- CANN toolkit detection (mirrors old/CMakeLists.txt) -------------------
+# ---- CANN toolkit detection ------------------------------------------------
 if(NOT DEFINED ASCEND_CANN_PACKAGE_PATH)
     foreach(_dir "/usr/local/Ascend/ascend-toolkit/latest"
                  "$ENV{HOME}/Ascend/ascend-toolkit/latest")
@@ -47,18 +36,7 @@ endif()
 if(NOT DEFINED ASCEND_CANN_PACKAGE_PATH OR NOT IS_DIRECTORY "${ASCEND_CANN_PACKAGE_PATH}")
     message(FATAL_ERROR "CANN toolkit not found. Pass -DASCEND_CANN_PACKAGE_PATH=...")
 endif()
-message(STATUS "CANN: ${ASCEND_CANN_PACKAGE_PATH}  SoC: ${SOC_VERSION}")
-
-# ascendc kernel cmake (CANN >= newer uses compiler/, older uses tools/)
-if(EXISTS ${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
-    set(ASCENDC_CMAKE_DIR ${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
-elseif(EXISTS ${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake)
-    set(ASCENDC_CMAKE_DIR ${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake)
-else()
-    message(FATAL_ERROR "ascendc_kernel_cmake not found under CANN package")
-endif()
-set(RUN_MODE "npu" CACHE STRING "run mode" FORCE)
-include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
+message(STATUS "CANN host headers/libraries: ${ASCEND_CANN_PACKAGE_PATH}")
 
 # REPO_ROOT is needed by the third-party search below, so it is resolved here rather than in the
 # paths section further down.
@@ -106,13 +84,12 @@ endif()
 
 # Resolve absl (and any other transitive DSO deps of the libs we link) through
 # their libprotobuf.so DT_NEEDED entries, rather than requiring each on our link
-# line. Applies to all targets defined below (not the device ExternalProject).
+# line. Applies to all host targets defined below.
 add_link_options(-Wl,--copy-dt-needed-entries)
 
 # ---- paths -----------------------------------------------------------------
 set(ENGINE_DIR   "${REPO_ROOT}/src/engine")
 set(STUBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform")
-set(DEVICE_DIR "${ENGINE_DIR}/retrieval/device")
 
 # ---- include-root mapping (symlinks created at configure time) -------------
 # The engine sources include both "src/full_recall/..." and "full_recall/...". Point
@@ -143,7 +120,6 @@ if(NPUR_PB_JSON_COMPAT_DIR)
 endif()
 
 set(COMMON_DEFINES
-    ASCEND_C_ENABLED                       # data_table_repository real (non-mock) path
     _GLIBCXX_USE_CXX11_ABI=${NPUR_GLIBCXX_ABI}
 )
 
@@ -192,49 +168,21 @@ endfunction()
 # Set PUBLIC on npur_common so it propagates to all downstream targets.
 set(NPUR_PRELUDE_OPT -include "${STUBS_DIR}/npur_prelude.h")
 
-# =============================================================================
-# 1. AscendC device kernels -> libascend_device.so + aclrtlaunch_*.h headers.
-#
-# The ascendc_library() ExternalProject build step re-runs on EVERY `cmake
-# --build` and is non-idempotent (fails the 2nd time with "unknown file type"),
-# which would force `rm -rf build` on every rebuild. To avoid that we PREFER a
-# device lib prebuilt out-of-tree by src/device/CMakeLists.txt:
-#
-#   cmake -S src/device -B build_device -DASCEND_CANN_PACKAGE_PATH=... -DSOC_VERSION=...
-#   cmake --build build_device -j
-#
-# If build_device/ is present we IMPORT it (no re-run, fast host iteration).
-# Otherwise we fall back to building it inline here (works on a clean tree, but
-# then every subsequent rebuild needs a clean build).
-# =============================================================================
+# Import the device library produced by run.sh's first build stage. Device kernels
+# have one build definition, in src/device, rather than a second inline fallback.
 set(NPUR_DEVICE_BUILD "${REPO_ROOT}/build_device"
-    CACHE PATH "prebuilt device build dir (from src/device); imported if present")
+    CACHE PATH "prebuilt device build directory (built from src/device)")
 set(_dev_lib "${NPUR_DEVICE_BUILD}/lib/libascend_device.so")
-set(_dev_inc "${NPUR_DEVICE_BUILD}/include")
-
-if(EXISTS "${_dev_lib}")
-    message(STATUS "Device: importing prebuilt ${_dev_lib}")
-    add_library(ascend_device SHARED IMPORTED GLOBAL)
-    set_target_properties(ascend_device PROPERTIES IMPORTED_LOCATION "${_dev_lib}")
-    set(NPUR_DEVICE_INC_DIR "${_dev_inc}")
-    set(NPUR_DEVICE_PREBUILT ON)
-else()
-    message(STATUS "Device: no prebuilt at ${_dev_lib}; building inline "
-                   "(subsequent rebuilds will need a clean build — prebuild via src/device to avoid).")
-    file(GLOB DEVICE_KERNELS
-        "${DEVICE_DIR}/filter/kernel_bitmap_text_filter.cpp"
-        "${DEVICE_DIR}/aggregator/kernel_aggregator.cpp"
-        "${DEVICE_DIR}/scorer/kernel_vector_mmad_op.cpp"
-        "${DEVICE_DIR}/topk/kernel_topk.cpp"
-    )
-    ascendc_library(ascend_device SHARED ${DEVICE_KERNELS})
-    ascendc_compile_definitions(ascend_device PRIVATE
-        TRIGGER_ERROR=0
-        $<$<BOOL:$<IN_LIST:${SOC_VERSION},Ascend910B1;Ascend910B2;Ascend910B3;Ascend910B4>>:SOC_910B>
-    )
-    set(NPUR_DEVICE_INC_DIR "${CMAKE_BINARY_DIR}/include")
-    set(NPUR_DEVICE_PREBUILT OFF)
+if(NOT EXISTS "${_dev_lib}")
+    message(FATAL_ERROR
+        "Prebuilt device library missing: ${_dev_lib}. Run bash run.sh --compile 1 "
+        "or build src/device into build_device before configuring host targets. "
+        "Use -DNPUR_DEVICE_BUILD=<device-build-directory> for a different location.")
 endif()
+message(STATUS "Device: importing prebuilt ${_dev_lib}")
+add_library(ascend_device SHARED IMPORTED GLOBAL)
+set_target_properties(ascend_device PROPERTIES IMPORTED_LOCATION "${_dev_lib}")
+set(NPUR_DEVICE_INC_DIR "${NPUR_DEVICE_BUILD}/include")
 
 # =============================================================================
 # 2. protobuf: generate src/full_recall/indexer/proto/*.pb.{h,cc}
@@ -266,7 +214,7 @@ list(APPEND COMMON_INCLUDES "${PROTO_GEN_DIR}")
 
 # =============================================================================
 # 3. Host libraries (bottom-up). Split so the search runtime can build even if
-#    the builder (rapidjson) needs more work.
+#    the offline producer can be selected independently.
 # =============================================================================
 
 # ---- npur_common: common + codec + proto + owned stubs --------------------
@@ -287,11 +235,6 @@ npur_apply_host_link_dirs(npur_common)
 target_link_libraries(npur_common PUBLIC ${NPUR_PROTOBUF_LIBS} gflags Threads::Threads)
 
 # ---- npur_search: data + query + searcher (the online runtime) ------------
-# NOTE: data_table_repository.cpp is deliberately excluded. It is the multi-shard
-# registry used only by process/ (which we bypass), and it references
-# ParseIndexLoadCards/ParseDeviceIds that were not part of the extraction. The
-# harness drives DataTable directly, so it is not needed. Re-add (with those
-# Parse* helpers stubbed) if multi-shard serving is pursued later.
 add_library(npur_search STATIC
     "${ENGINE_DIR}/index/data_table.cpp"
     "${ENGINE_DIR}/index/docid/doc_id_mapping.cpp"
@@ -313,12 +256,8 @@ add_library(npur_search STATIC
 # in ${NPUR_DEVICE_INC_DIR}, plus the kernel entry symbols in libascend_device.so.
 target_include_directories(npur_search PUBLIC ${COMMON_INCLUDES} "${NPUR_DEVICE_INC_DIR}")
 target_compile_definitions(npur_search PUBLIC ${COMMON_DEFINES})
-if(NOT NPUR_DEVICE_PREBUILT)
-    add_dependencies(npur_search ascend_device)  # inline build must finish first
-endif()
 # CANN host libs (ascendcl, tiling, register, platform, ...) live in <CANN>/lib64;
 # add it to the link search path and embed as rpath so fr_search also runs.
-set(CANN_LIB_DIR "${ASCEND_CANN_PACKAGE_PATH}/lib64")
 # CANN libs present in this toolkit's lib64: libascendcl.so, libregister.so,
 # libplatform.so, libascendalog.so, libtiling_api.a. There is NO libtiling.so
 # here (the BUILD file listed -ltiling, but this CANN version folds it into
@@ -380,10 +319,8 @@ if(NPUR_BUILD_BUILDER)
     add_library(npur_build STATIC
         "${ENGINE_DIR}/indexer/file/file_reader.cpp"
         "${ENGINE_DIR}/indexer/file/file_writer.cpp"
-        "${ENGINE_DIR}/indexer/file/memory_data_manager.cpp"
         "${ENGINE_DIR}/indexer/schema/builder_schema.cpp"
         "${ENGINE_DIR}/indexer/builder/builder_impl.cpp"
-        "${ENGINE_DIR}/indexer/builder/stream_input.cpp"
         "${ENGINE_DIR}/indexer/builder/meta_builder.cpp"
         "${ENGINE_DIR}/indexer/builder/segment/idmapping_builder.cpp"
         "${ENGINE_DIR}/indexer/builder/segment/vector_builder.cpp"
@@ -401,7 +338,7 @@ if(NPUR_BUILD_BUILDER)
 endif()
 
 # =============================================================================
-# 4. Search harness executable (Phase 6). Gated on the driver existing.
+# 4. Search benchmark executable.
 # =============================================================================
 if(NPUR_BUILD_SEARCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/harness/main.cpp")
     # main.cpp keeps the flags, the run schedules and main(). What it drives sits in three
@@ -423,46 +360,14 @@ if(NPUR_BUILD_SEARCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/harness/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/harness/run/schedule_pipeline.cpp")
     target_link_libraries(fr_search PRIVATE npur_search npur_common)
     npur_apply_executable_runtime_paths(fr_search)
-    # When importing a prebuilt device lib, embed its dir as rpath so the executable
-    # finds libascend_device.so at runtime (CMake auto-adds this only for in-tree libs).
-    if(NPUR_DEVICE_PREBUILT)
-        target_link_options(fr_search PRIVATE "-Wl,-rpath,${NPUR_DEVICE_BUILD}/lib")
-    endif()
+    # Imported libraries need an explicit runtime path to the device build.
+    target_link_options(fr_search PRIVATE "-Wl,-rpath,${NPUR_DEVICE_BUILD}/lib")
 elseif(NPUR_BUILD_SEARCH)
-    message(STATUS "src/harness/main.cpp not present yet; skipping fr_search (Phase 6).")
-endif()
-
-# ---- fr_npuload: standalone NPU load generator (simulated load fluctuation) ----
-# Links ascend_device for the MMad scorer kernel (the compute half of the load) but NOT
-# npur_search: it borrows one kernel, not the engine, so it cannot perturb the measured process
-# except through the device contention that is its entire purpose.
-# fr_loadbench: 只量"切片并行搬到 NPU"的耗时，不链引擎，只要 ACL。
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/harness/load_bench.cpp")
-    add_executable(fr_loadbench "${CMAKE_CURRENT_SOURCE_DIR}/harness/load_bench.cpp")
-    target_include_directories(fr_loadbench PRIVATE ${COMMON_INCLUDES})
-    target_compile_definitions(fr_loadbench PRIVATE ${COMMON_DEFINES})
-    target_link_libraries(fr_loadbench PRIVATE ascendcl gflags Threads::Threads)
-    npur_apply_host_link_dirs(fr_loadbench)
-    npur_apply_executable_runtime_paths(fr_loadbench)
-endif()
-
-if(NPUR_BUILD_SEARCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/harness/npu_load.cpp")
-    add_executable(fr_npuload "${CMAKE_CURRENT_SOURCE_DIR}/harness/npu_load.cpp")
-    target_include_directories(fr_npuload PRIVATE ${COMMON_INCLUDES} "${NPUR_DEVICE_INC_DIR}")
-    target_compile_definitions(fr_npuload PRIVATE ${COMMON_DEFINES})
-    target_link_libraries(fr_npuload PRIVATE ascend_device ascendcl gflags Threads::Threads)
-    if(NOT NPUR_DEVICE_PREBUILT)
-        add_dependencies(fr_npuload ascend_device)
-    endif()
-    npur_apply_host_link_dirs(fr_npuload)
-    npur_apply_executable_runtime_paths(fr_npuload)
-    if(NPUR_DEVICE_PREBUILT)
-        target_link_options(fr_npuload PRIVATE "-Wl,-rpath,${NPUR_DEVICE_BUILD}/lib")
-    endif()
+    message(FATAL_ERROR "Missing cards query benchmark entry: src/harness/main.cpp")
 endif()
 
 # =============================================================================
-# 5. Data converter (Phase 5). Standalone: only needs the generated proto +
+# 5. Data converter. Standalone: only needs the generated proto +
 #    protobuf; no CANN. Emits schema.json + per-segment builder input.
 # =============================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/converter/build_input.cpp")

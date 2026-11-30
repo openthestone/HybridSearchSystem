@@ -7,11 +7,10 @@
 #include <sstream>
 
 #include "acl/acl.h"
-#include "src/full_recall/core/log_definition.h"
 #include "src/full_recall/retrieval/device/device_common_external.h"
 #include "src/utils/env_switch.h"
 #include "src/utils/logger.h"
-#include "text_filter.h"
+#include "src/full_recall/retrieval/query/query_node.h"
 
 namespace NpuRetrieval {
 
@@ -48,14 +47,12 @@ std::atomic<uint64_t> g_bitlistDeepCalls{0};
 // NPUR_EXPR_STATS=1: shape of the post-order filter expression (operands per node, per operator).
 struct ExprShapeStats {
     std::atomic<uint64_t> calls{0};
-    std::atomic<uint64_t> nodes[4]{};     // indexed by FilterOpType order below
-    std::atomic<uint64_t> postings[4]{};  // posting operands consumed by each op type
-    std::atomic<uint64_t> stacks[4]{};    // stack operands consumed by each op type
+    std::atomic<uint64_t> nodes[3]{};     // indexed by FilterOpType order below
+    std::atomic<uint64_t> postings[3]{};  // posting operands consumed by each op type
+    std::atomic<uint64_t> stacks[3]{};    // stack operands consumed by each op type
     // operands per node, bucketed 1,2,3,4,5-8,9-16,17-32,>32
     std::atomic<uint64_t> andOrHist[8]{};
-    std::atomic<uint64_t> conjPartHist[8]{};
     std::atomic<uint64_t> maxOperands{0};
-    std::atomic<uint64_t> maxConjParts{0};
 
     static uint32_t Bucket(uint64_t n) {
         if (n == 0) {
@@ -97,10 +94,8 @@ static uint32_t ExprOpSlot(uint32_t opType) {
             return 1;
         case FilterOpType::NOT:
             return 2;
-        case FilterOpType::CONJUNCTION:
-            return 3;
         default:
-            return 3;
+            return 0;
     }
 }
 }  // namespace
@@ -176,26 +171,12 @@ bool ExprStatsEnabled() {
     return on;
 }
 
-// Node encodings, same as CheckPostExpr validates: AND, OR and NOT are [op, postingNum, stackNum];
-// CONJUNCTION is [op, partNum, n0..n_{partNum-1}]. Called only after CheckPostExpr returned true.
+// AND, OR and NOT use [op, postingNum, stackNum]. Called after CheckPostExpr validates the expression.
 void NoteExprShape(const std::vector<uint32_t>& postExpr) {
     for (uint32_t idx = 0; idx < postExpr.size(); idx++) {
         const uint32_t opType = postExpr[idx];
         const uint32_t slot = ExprOpSlot(opType);
         g_exprStats.nodes[slot].fetch_add(1, std::memory_order_relaxed);
-        if (opType == FilterOpType::CONJUNCTION) {
-            const uint32_t partNum = postExpr[idx + 1];
-            g_exprStats.conjPartHist[ExprShapeStats::Bucket(partNum)].fetch_add(1, std::memory_order_relaxed);
-            g_exprStats.NoteMax(g_exprStats.maxConjParts, partNum);
-            uint64_t total = 0;
-            for (uint32_t i = 1; i <= partNum; i++) {
-                total += postExpr[idx + 1 + i];
-            }
-            g_exprStats.postings[slot].fetch_add(total, std::memory_order_relaxed);
-            g_exprStats.NoteMax(g_exprStats.maxOperands, total);
-            idx = idx + partNum + 1;
-            continue;
-        }
         const uint32_t postingNum = postExpr[idx + 1];
         const uint32_t stackNum = postExpr[idx + 2];
         g_exprStats.postings[slot].fetch_add(postingNum, std::memory_order_relaxed);
@@ -213,22 +194,17 @@ void NoteExprShape(const std::vector<uint32_t>& postExpr) {
         return;
     }
     std::ostringstream oss;
-    static const char* kNames[4] = {"and", "or", "not", "conj"};
+    static const char* kNames[3] = {"and", "or", "not"};
     oss << "[EXPRSTAT] exprs=" << seen;
-    for (uint32_t i = 0; i < 4; i++) {
+    for (uint32_t i = 0; i < 3; i++) {
         oss << " " << kNames[i] << "={nodes=" << g_exprStats.nodes[i].load(std::memory_order_relaxed)
             << ",postings=" << g_exprStats.postings[i].load(std::memory_order_relaxed)
             << ",stacks=" << g_exprStats.stacks[i].load(std::memory_order_relaxed) << "}";
     }
-    oss << " maxOperands=" << g_exprStats.maxOperands.load(std::memory_order_relaxed)
-        << " maxConjParts=" << g_exprStats.maxConjParts.load(std::memory_order_relaxed);
+    oss << " maxOperands=" << g_exprStats.maxOperands.load(std::memory_order_relaxed);
     oss << " andOrOperandHist(1,2,3,4,5-8,9-16,17-32,32+)=[";
     for (uint32_t b = 0; b < 8; b++) {
         oss << g_exprStats.andOrHist[b].load(std::memory_order_relaxed) << (b == 7 ? "" : ",");
-    }
-    oss << "] conjPartHist=[";
-    for (uint32_t b = 0; b < 8; b++) {
-        oss << g_exprStats.conjPartHist[b].load(std::memory_order_relaxed) << (b == 7 ? "" : ",");
     }
     oss << "]";
     fprintf(stdout, "%s\n", oss.str().c_str());
@@ -332,118 +308,6 @@ void NoteBitlistDeep(const BitlistCallShape& s) {
         fprintf(stdout, "%s\n", oss.str().c_str());
         fflush(stdout);
     }
-}
-
-// ---- the two debug dumps, both reached only through PRINT_RES_ENABLE -------
-namespace {
-const uint32_t PRINT_TARGET_SEGMENT_INDEX = 0;  // print info for this target segment
-}  // namespace
-
-void TextFilter::PrintDevicePostings(uint8_t*& devicePostings, size_t postingsByteSize, uint32_t postingsNum,
-                                     uint32_t segmentsNum, std::vector<uint8_t*> postings) {
-    uint64_t* devicePostingsHost;
-    uint16_t* segHost;
-    auto ret = aclrtMallocHost((void**)&devicePostingsHost, postingsByteSize);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("PrintDevicePostings aclrtMallocHost fail, error code is:" << ret);
-        return;
-    }
-    ret = aclrtMallocHost((void**)&segHost, m_segmentByteSize);
-    if (ret != ACL_SUCCESS) {
-        CHECK_ACL_ONLY_LOG(aclrtFreeHost(devicePostingsHost));
-        LOG_ERROR("PrintDevicePostings aclrtMallocHost fail, error code is:" << ret);
-        return;
-    }
-    ret =
-        aclrtMemcpy(devicePostingsHost, postingsByteSize, devicePostings, postingsByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
-    if (ret != ACL_SUCCESS) {
-        CHECK_ACL_ONLY_LOG(aclrtFreeHost(devicePostingsHost));
-        CHECK_ACL_ONLY_LOG(aclrtFreeHost(segHost));
-        LOG_ERROR("PrintDevicePostings aclrtMemcpy fail, error code is:" << ret);
-        return;
-    }
-
-    for (size_t postingsNumIdx = 0; postingsNumIdx < postingsNum; postingsNumIdx++) {
-        for (size_t segmentsNumIdx = 0; segmentsNumIdx < segmentsNum; segmentsNumIdx++) {
-            if (segmentsNumIdx != PRINT_TARGET_SEGMENT_INDEX || postingsNumIdx != 0) {
-                continue;
-            }
-            aclrtMemcpy(segHost, m_segmentByteSize,
-                        (uint8_t*)(*(devicePostingsHost + segmentsNumIdx * postingsNum + postingsNumIdx)),
-                        m_segmentByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
-
-            std::string postingsRawStr;
-            for (size_t i = 0; i < m_segmentByteSize / sizeof(uint16_t); i++) {
-                std::ostringstream oss;
-                uint64_t value = *(segHost + i);
-                oss << std::hex << std::uppercase << (uint64_t)value;
-                postingsRawStr += oss.str() + ",";
-            }
-            LOG_INFO(" --- after PostingBitListToSet: posting["
-                     << postingsNumIdx << "], seg[" << segmentsNumIdx
-                     << "], device_addr:" << *(devicePostingsHost + segmentsNumIdx * postingsNum + postingsNumIdx)
-                     << " = [" << postingsRawStr << "]");
-        }
-    }
-    for (size_t segmentsNumIdx = 0; segmentsNumIdx < segmentsNum; segmentsNumIdx++) {
-        if (segmentsNumIdx != PRINT_TARGET_SEGMENT_INDEX) {
-            continue;
-        }
-        std::string addrStr;
-        for (size_t postingsNumIdx = 0; postingsNumIdx < postingsNum; postingsNumIdx++) {
-            std::ostringstream oss;
-            uint64_t value = (uint64_t)(postings[segmentsNumIdx * postingsNum + postingsNumIdx]);
-            oss << std::hex << std::uppercase << (uint64_t)value;
-            addrStr += oss.str() + ",";
-        }
-        LOG_INFO("before PostingBitListToSet, devicePostings seg[" << segmentsNumIdx << "], addrs:[" << addrStr << "]");
-    }
-    for (size_t segmentsNumIdx = 0; segmentsNumIdx < segmentsNum; segmentsNumIdx++) {
-        if (segmentsNumIdx != PRINT_TARGET_SEGMENT_INDEX) {
-            continue;
-        }
-        std::string addrStr;
-        for (size_t postingsNumIdx = 0; postingsNumIdx < postingsNum; postingsNumIdx++) {
-            std::ostringstream oss;
-            uint64_t value = *(devicePostingsHost + segmentsNumIdx * postingsNum + postingsNumIdx);
-            oss << std::hex << std::uppercase << (uint64_t)value;
-            addrStr += oss.str() + ",";
-        }
-        LOG_INFO("after PostingBitListToSet, devicePostings: seg[" << segmentsNumIdx << "], addrs:[" << addrStr << "]");
-    }
-    CHECK_ACL_ONLY_LOG(aclrtFreeHost(devicePostingsHost));
-    CHECK_ACL_ONLY_LOG(aclrtFreeHost(segHost));
-}
-
-void TextFilter::PrintFilterRes(const uint8_t* resultInDevice) {
-    const uint32_t segmentsNum = m_dataTable->GetSegmentNum();
-    uint16_t* resultHost;
-    uint32_t resultHostByteSize = segmentsNum * m_segmentByteSize;
-    auto ret = aclrtMallocHost((void**)&resultHost, resultHostByteSize);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("PrintFilterRes aclrtMallocHost fail, error code is:" << ret);
-        return;
-    }
-    ret = aclrtMemcpy(resultHost, resultHostByteSize, resultInDevice, resultHostByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
-    if (ret != ACL_SUCCESS) {
-        CHECK_ACL_ONLY_LOG(aclrtFreeHost(resultHost));
-        LOG_ERROR("PrintFilterRes aclrtMemcpy fail, error code is:" << ret);
-        return;
-    }
-    for (uint32_t segIdx = 0; segIdx < segmentsNum; segIdx++) {
-        if (segIdx != PRINT_TARGET_SEGMENT_INDEX) {
-            continue;
-        }
-        std::string postingsRawStr;
-        for (uint32_t i = 0; i < m_segmentLength; i++) {
-            std::ostringstream oss;
-            uint64_t value = *(resultHost + segIdx * m_segmentLength + i);
-            oss << std::hex << std::uppercase << (uint64_t)value;
-            postingsRawStr += oss.str() + ",";
-        }
-        LOG_INFO("after BitmapTextFilter:  seg[" << segIdx << "] = [" << postingsRawStr << "]");
-    }
-    CHECK_ACL_ONLY_LOG(aclrtFreeHost(resultHost));
 }
 
 }  // namespace NpuRetrieval

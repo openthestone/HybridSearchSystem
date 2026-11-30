@@ -7,6 +7,23 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
+# 保留显式参数的身份，传给 exp.sh 时路径赋值仍作为 CLI 参数校验。
+extra=()
+for arg in "$@"; do
+    case "${arg}" in
+        --help|-h)
+            echo "Usage: ./cards.sh [NAME=VALUE ...]"
+            echo "Paths: DATA_ROOT, RUNS_DIR, WORK_DIR, LOG_DIR; paths passed at the release entry are resolved there."
+            exit 0 ;;
+        *=*)
+            name="${arg%%=*}"
+            [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "[错误] 非法参数：${arg}" >&2; exit 1; }
+            export "${arg}"
+            [[ "${name}" == "CARDS" ]] || extra+=("${arg}") ;;
+        *) echo "[错误] 不支持参数：${arg}" >&2; exit 1 ;;
+    esac
+done
+
 # 卡数：优先按机器上可见的 davinci 设备数自动探测；探测不到再用 FALLBACK。
 # 不探测的话，两卡机器上要跑到 4 卡那一档才撞上 aclrtSetDevice 的 107001（无效设备号），
 # 前一档已经白跑了。CARDS=<n> 可以显式覆盖。
@@ -21,8 +38,10 @@ detect_cards() {
 FALLBACK_CARDS=8        # 探测失败时用这个
 CARDS="${CARDS:-$(detect_cards)}"
 (( CARDS > 0 )) || CARDS="${FALLBACK_CARDS}"
-CARDS_PER_GROUP=2       # 每组卡数保持不变，卡数增加等于组数增加
-BATCH_SIZES="1 2 4 8"
+CARDS_PER_GROUP="${CARDS_PER_GROUP:-2}"       # 每组卡数保持不变，卡数增加等于组数增加
+BATCH_SIZES="${BATCH_SIZES:-1 2 4 8}"
+[[ "${CARDS}" =~ ^[1-9][0-9]*$ && "${CARDS_PER_GROUP}" =~ ^[1-9][0-9]*$ ]] \
+    || { echo "[错误] CARDS 和 CARDS_PER_GROUP 必须为正整数" >&2; exit 1; }
 
 LOG_DIR="${LOG_DIR:-logs}"
 mkdir -p "${LOG_DIR}"
@@ -44,7 +63,8 @@ for ((n = CARDS_PER_GROUP; n <= CARDS; n += CARDS_PER_GROUP)); do
     devs=""
     for ((i = 0; i < n; i++)); do devs+="${devs:+,}${i}"; done
     echo "######################## ${n} 卡 ########################" | tee -a "${LOG}"
-    tools/exp.sh latency DEVICE_IDS="${devs}" BATCH_SIZES="${BATCH_SIZES}" 2>&1 | tee -a "${LOG}"
+    bash tools/exp.sh latency "${extra[@]}" DEVICE_IDS="${devs}" CARDS_PER_GROUP="${CARDS_PER_GROUP}" \
+        BATCH_SIZES="${BATCH_SIZES}" 2>&1 | tee -a "${LOG}"
     (( PIPESTATUS[0] == 0 )) || rc=1
 done
 (( rc == 0 )) || echo "[Warn] 有卡数档位执行失败，详见 ${LOG}" | tee -a "${LOG}"

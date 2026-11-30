@@ -1,4 +1,3 @@
-#include <gflags/gflags.h>
 #include "vector_builder.h"
 #include <filesystem>
 #include <fstream>
@@ -8,7 +7,6 @@
 #include "src/utils/logger.h"
 #include "src/full_recall/core/number/trans_number.h"
 
-DECLARE_bool(build_from_memory);
 namespace NpuRetrieval {
 namespace {
 // dimensions are laid out in blocks of 16; a partial tail block is zero-padded
@@ -82,17 +80,9 @@ bool VectorBuilder::ConsumeDoc(GlobalDocID gdocid, uint32_t ldocid, const std::s
     return WriteDocVectorBlocks(section, gdocid, ldocid, dimension, dimSplitNum, vecOutputFile);
 }
 
-bool VectorBuilder::ConsumeDoc(GlobalDocID gdocid, uint32_t ldocid, const uint8_t* data, size_t dataSize,
-                               uint16_t dimension, uint32_t dimSplitNum, std::ofstream& vecOutputFile) {
-    Building::Section section;
-    if (!section.ParseFromArray(data, dataSize)) {
-        LOG_ERROR("parse vector section fail from memory array");
-        return false;
-    }
-    return WriteDocVectorBlocks(section, gdocid, ldocid, dimension, dimSplitNum, vecOutputFile);
-}
 
-bool VectorBuilder::BuildVectorField(const std::string& inputKey, uint32_t segIdx, uint16_t dimension,
+
+bool VectorBuilder::BuildVectorField(const std::string& inputKey, uint16_t dimension,
                                      const std::unordered_map<uint64_t, uint32_t>& gdocid2ldocid,
                                      const std::string& outputFileName) {
     LOG_INFO("vector builder start, file:" << inputKey << " dimension is :" << dimension);
@@ -124,37 +114,19 @@ bool VectorBuilder::BuildVectorField(const std::string& inputKey, uint32_t segId
         return true;
     };
 
-    bool ret = false;
-    if (FLAGS_build_from_memory) {
-        ret = ReadAndDoTaskFromMemory(
-            inputKey, segIdx,
-            [this, &checkOrder, dimension, dimSplitNum, &vecOutputFile](GlobalDocID gdocid, uint32_t localDocid,
-                                                                        uint32_t docCount, const uint8_t* data,
-                                                                        size_t dataSize) -> bool {
-                if (!checkOrder(gdocid, localDocid, docCount)) {
-                    return false;
-                }
-                if (!ConsumeDoc(gdocid, localDocid, data, dataSize, dimension, dimSplitNum, vecOutputFile)) {
-                    LOG_ERROR("ConsumeDoc fail");
-                    return false;
-                }
-                return true;
-            });
-    } else {
-        ret = ReadAndDoTask(
-            inputKey,
-            [this, &checkOrder, dimension, dimSplitNum, &vecOutputFile](
-                GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount, const std::string& byteDataBuffer) -> bool {
-                if (!checkOrder(gdocid, localDocid, docCount)) {
-                    return false;
-                }
-                if (!ConsumeDoc(gdocid, localDocid, byteDataBuffer, dimension, dimSplitNum, vecOutputFile)) {
-                    LOG_ERROR("ConsumeDoc fail");
-                    return false;
-                }
-                return true;
-            });
-    }
+    const bool ret = ReadAndDoTask(
+        inputKey,
+        [this, &checkOrder, dimension, dimSplitNum, &vecOutputFile](
+            GlobalDocID gdocid, uint32_t localDocid, uint32_t docCount, const std::string& byteDataBuffer) -> bool {
+            if (!checkOrder(gdocid, localDocid, docCount)) {
+                return false;
+            }
+            if (!ConsumeDoc(gdocid, localDocid, byteDataBuffer, dimension, dimSplitNum, vecOutputFile)) {
+                LOG_ERROR("ConsumeDoc fail");
+                return false;
+            }
+            return true;
+        });
 
     if (!ret) {
         vecOutputFile.close();
@@ -232,10 +204,10 @@ bool VectorBuilder::Build(NpuRetrieval::BuilderSchema& schema, const std::string
             return false;
         }
         std::string inputKey = name;
-        if (!FLAGS_build_from_memory && !ResolveInputPath(inputDir, name, segmentid, inputKey)) {
+        if (!ResolveInputPath(inputDir, name, segmentid, inputKey)) {
             return false;
         }
-        if (!BuildVectorField(inputKey, segmentid, dimension, gdocid2ldocid, outputVecFilePath)) {
+        if (!BuildVectorField(inputKey, dimension, gdocid2ldocid, outputVecFilePath)) {
             LOG_ERROR("BuildVectorField fail. vector name" << name);
             return false;
         }

@@ -8,7 +8,7 @@
 
 #include "../host/cpu_affinity.h"
 #include "../query/query_io.h"
-#include "configuration/develop_configuration.h"
+#include "src/configuration/develop_configuration.h"
 #include "flags.h"
 #include "src/full_recall/retrieval/searcher/runtime/stream_manager.h"
 #include "src/utils/env_switch.h"
@@ -34,22 +34,6 @@ bool ResolveShards(ShardLayout& out) {
     if (!SetCardCpus(FLAGS_card_cpus, out.devices, &affinityErr)) {
         LOG_ERROR(affinityErr);
         return false;
-    }
-    // Round-robin searches each query on ONE card, so every card must hold the WHOLE corpus.
-    // Sharded (disjoint) index dirs here make recall land near 1/N; distinct dirs are the tell.
-    if (FLAGS_round_robin && out.dirs.size() > 1) {
-        bool allSame = true;
-        for (size_t i = 1; i < out.dirs.size(); ++i)
-            if (out.dirs[i] != out.dirs[0])
-                allSame = false;
-        if (!allSame) {
-            LOG_ERROR("--round_robin needs the FULL corpus on every card, but --shard_index_dirs lists "
-                      << out.dirs.size()
-                      << " DIFFERENT dirs (these look like disjoint shards). Every query would "
-                         "search only its card's slice and recall would collapse to ~1/N. Pass ONE "
-                         "full-corpus index dir (run.sh replicates it across --device_ids).");
-            return false;
-        }
     }
     return true;
 }
@@ -122,19 +106,11 @@ bool InitStreamPool(const ShardLayout& layout) {
     return true;
 }
 
-uint64_t RecallCorpusDocNum(const ShardLayout& layout,
-                            const std::vector<std::shared_ptr<NpuRetrieval::DataTable>>& tables, uint64_t totalDocNum) {
-    const uint32_t nShards = layout.count();
-    if (FLAGS_round_robin)
-        return tables[0]->GetDocNum();
-    if (FLAGS_shard_group_size > 0 && nShards >= static_cast<uint32_t>(FLAGS_shard_group_size) &&
-        nShards % static_cast<uint32_t>(FLAGS_shard_group_size) == 0) {
-        uint64_t docNum = 0;
-        for (int j = 0; j < FLAGS_shard_group_size; ++j)
-            docNum += tables[j]->GetDocNum();
-        return docNum;
-    }
-    return totalDocNum;  // plain sharding: the shards are disjoint, so their sum
+uint64_t RecallCorpusDocNum(const std::vector<std::shared_ptr<NpuRetrieval::DataTable>>& tables) {
+    uint64_t docs = 0;
+    for (int j = 0; j < FLAGS_shard_group_size; ++j)
+        docs += tables[j]->GetDocNum();
+    return docs;
 }
 
 bool LoadRunInputs(RunInputs& out) {
@@ -146,12 +122,12 @@ bool LoadRunInputs(RunInputs& out) {
     out.nq = (FLAGS_num_queries > 0) ? static_cast<size_t>(FLAGS_num_queries) : out.queries.size();
 
     if (!FLAGS_filter_file.empty()) {
-        if (!LoadFilters(FLAGS_filter_file, out.nq, FLAGS_filter_seed, out.filters))
+        if (!LoadFilters(FLAGS_filter_file, out.nq, FLAGS_filter_seed, out.filters, out.queries.size()))
             return false;
         out.haveFilters = true;
     }
     out.topks.assign(out.nq, static_cast<uint32_t>(FLAGS_topk));
-    if (!FLAGS_topk_file.empty() && !LoadTopKFile(FLAGS_topk_file, out.nq, out.topks))
+    if (!FLAGS_topk_file.empty() && !LoadTopKFile(FLAGS_topk_file, out.nq, out.topks, out.queries.size()))
         return false;
     return true;
 }

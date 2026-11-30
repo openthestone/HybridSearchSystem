@@ -1,7 +1,7 @@
 #include "gm_memory_manager.h"
 #include "utils/logger.h"
 #include "acl/acl.h"
-#include "configuration/develop_configuration.h"
+#include "src/configuration/develop_configuration.h"
 #include "src/full_recall/core/constant_definition.h"
 
 namespace NpuRetrieval {

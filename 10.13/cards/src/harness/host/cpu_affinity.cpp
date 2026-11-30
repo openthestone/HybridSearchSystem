@@ -2,10 +2,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
-#endif
 
 #include "cpu_affinity.h"
 
@@ -17,7 +15,6 @@ namespace npur_harness {
 
 // The cards do not share a NUMA node (card 0 off node4, card 1 off node2 on the 2-card box), so
 // a process-wide `taskset` is remote to at least one of them and its H2D/D2H crosses QPI.
-#ifdef __linux__
 static std::vector<cpu_set_t> g_cardCpus;
 
 static bool ParseCpuList(const std::string& s, cpu_set_t& out) {
@@ -31,11 +28,10 @@ static bool ParseCpuList(const std::string& s, cpu_set_t& out) {
         if (tok.empty())
             continue;
         const size_t dash = tok.find('-');
-        char* endp = nullptr;
-        const long lo = std::strtol(tok.c_str(), &endp, 10);
+        const long lo = std::strtol(tok.c_str(), nullptr, 10);
         long hi = lo;
         if (dash != std::string::npos)
-            hi = std::strtol(tok.c_str() + dash + 1, &endp, 10);
+            hi = std::strtol(tok.c_str() + dash + 1, nullptr, 10);
         if (lo < 0 || hi < lo || hi >= CPU_SETSIZE)
             return false;
         for (long c = lo; c <= hi; ++c) {
@@ -61,10 +57,6 @@ void PinThreadToCards(size_t firstCard, size_t count) {
         CPU_OR(&u, &u, &g_cardCpus[c]);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &u);
 }
-#else
-void PinThreadToCard(size_t) {}
-void PinThreadToCards(size_t, size_t) {}
-#endif
 
 std::vector<std::string> SplitCsv(const std::string& s) {
     std::vector<std::string> out;
@@ -79,7 +71,6 @@ std::vector<std::string> SplitCsv(const std::string& s) {
     return out;
 }
 
-#ifdef __linux__
 bool SetCardCpus(const std::string& spec, const std::vector<int32_t>& deviceIds, std::string* error) {
     if (spec.empty())
         return true;
@@ -113,10 +104,5 @@ bool SetCardCpus(const std::string& spec, const std::vector<int32_t>& deviceIds,
     std::printf("\n");
     return true;
 }
-#else
-bool SetCardCpus(const std::string&, const std::vector<int32_t>&, std::string*) {
-    return true;  // --card_cpus is silently ignored off Linux, as it always was
-}
-#endif
 
 }  // namespace npur_harness

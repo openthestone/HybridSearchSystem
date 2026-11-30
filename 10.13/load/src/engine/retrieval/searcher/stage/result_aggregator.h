@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include "acl/acl.h"
 #include "src/full_recall/index/docid/doc_id_mapping.h"
@@ -37,9 +38,6 @@ class ResultAggregator {
         m_deviceId = deviceId;
     }
 
-    bool AggrAndTopK(uint8_t* filterResultInDevice, uint8_t* docScoreInDevice, size_t docAllByteSize,
-                     uint8_t*& docLocationInDeviceConst, std::shared_ptr<FullRecallResult>& fullRecallResult);
-
     // Device, on false, has already freed everything; on true it either fills `out` (Extract must
     // run and free it) or leaves out.empty.
     bool AggrAndTopKDevice(uint8_t* filterResultInDevice, uint8_t* docScoreInDevice, size_t docAllByteSize,
@@ -70,10 +68,6 @@ class ResultAggregator {
     void FreeAggregator(uint8_t* hostTOPKResult, uint8_t* hostDocLocation, GmBlock& docLocationInDeviceResultChunk,
                         GmBlock& resultNextInDeviceChunk, GmBlock& resultLocationNextInDeviceChunk);
 
-    bool AggregatorResultFill(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
-                              uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice, uint8_t* hostTOPKResult,
-                              uint8_t* hostDocLocation, uint32_t effectiveCount, uint32_t effectiveCountSmaller,
-                              std::shared_ptr<FullRecallResult>& fullRecallResult);
     bool AggregatorResultFillD2H(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
                                  uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice,
                                  uint8_t* hostTOPKResult, uint8_t* hostDocLocation, uint32_t effectiveCount,

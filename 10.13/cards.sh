@@ -4,5 +4,5 @@
 # PREPARE=1 只做准备和编译，不跑验收项。
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
-prepare cards
-exec "${ENTRY}" "$@"
+prepare cards "$@"
+run_entry

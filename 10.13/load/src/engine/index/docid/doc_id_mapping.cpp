@@ -11,10 +11,7 @@
 namespace NpuRetrieval {
 bool DocIdMapping::ResolveIdMappingDir(std::string& realInputDir) {
     std::string idMappingDir = m_dataDir + "/" + ID_MAPPING_DIR;
-    if (!GetRealFilePath(idMappingDir, realInputDir)) {
-        LOG_ERROR("GetRealFilePath of idMappingDir failed.");
-        return false;
-    }
+    GetRealFilePath(idMappingDir, realInputDir);
     std::error_code ec;
     if (!std::filesystem::exists(realInputDir, ec) || !std::filesystem::is_directory(realInputDir, ec)) {
         LOG_ERROR("idMappingDir path not exists or is not a directory. file path:" << realInputDir);
@@ -100,7 +97,6 @@ bool DocIdMapping::ReadGdocidSegment(std::ifstream& ifs, uint32_t& ldocid) {
             return false;
         }
         m_gDocIds.emplace_back(gdocid);
-        m_gDocId2LDocId[gdocid] = ldocid;
         ldocid++;
     }
     LOG_DEBUG("ReadGdocidSegment success");
@@ -149,8 +145,6 @@ bool DocIdMapping::ReadSdocidSegment(std::ifstream& ifs, uint32_t segmentId, uin
             return false;
         }
         LOG_DEBUG("sdocid is:" << sdocid << " ldocid is:" << ldocid);
-        m_sDocIds.emplace_back(sdocid);
-        m_sDocId2LDocId[sdocid] = ldocid;
         ldocid++;
     }
     return true;
@@ -165,31 +159,4 @@ bool DocIdMapping::GetGDocId(uint32_t lDocId, uint64_t& gDocid) const {
     return true;
 }
 
-std::string DocIdMapping::GetSDocId(uint32_t lDocId) const {
-    if (lDocId >= m_sDocIds.size()) {
-        LOG_ERROR("invalid ldocid:" << lDocId);
-        return "";
-    }
-    return m_sDocIds[lDocId];
-}
-
-bool DocIdMapping::GetLDocId(uint64_t gDocId, uint32_t& lDocid) const {
-    auto iter = m_gDocId2LDocId.find(gDocId);
-    if (iter == m_gDocId2LDocId.end()) {
-        LOG_ERROR("invalid gDocId:" << gDocId);
-        return false;
-    }
-    lDocid = iter->second;
-    return true;
-}
-
-bool DocIdMapping::GetLDocId(const std::string& sDocId, uint32_t& lDocid) const {
-    auto iter = m_sDocId2LDocId.find(sDocId);
-    if (iter == m_sDocId2LDocId.end()) {
-        LOG_ERROR("invalid sDocId:" << sDocId);
-        return false;
-    }
-    lDocid = iter->second;
-    return true;
-}
 }  // namespace NpuRetrieval

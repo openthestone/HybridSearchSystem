@@ -12,6 +12,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,10 @@ class RunContext {
     std::vector<double> mergeMs;               // host merge ms per query
     const bool dumpShardLat;
     double wallMs = 0.0;  // the timed pass, which is what qps is computed from
+
+    // Monotonic query window for validating that external load covered the timed pass.
+    void RecordQueryWindow(std::chrono::steady_clock::time_point start,
+                           std::chrono::steady_clock::time_point end);
 
     // ---- --target_qps open-loop pacing -------------------------------------
     const double paceQps;

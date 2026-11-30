@@ -14,7 +14,7 @@
 namespace npur_harness {
 namespace {
 constexpr uint32_t kRecallRefMagic = 0x46455252u;  // "RREF"
-constexpr uint32_t kRecallRefVersion = 2;
+constexpr uint32_t kRecallRefVersion = 3;  // preserve source-query/filter alignment for prefixes and repeats
 
 struct Better {
     bool operator()(const std::pair<float, int64_t>& a, const std::pair<float, int64_t>& b) const {
@@ -170,6 +170,15 @@ std::string RecallFingerprint(const RecallRefInputs& in) {
     put(&in.filterSeed, sizeof(in.filterSeed));
     put(&in.topk, sizeof(in.topk));
     put(&in.numQueriesFlag, sizeof(in.numQueriesFlag));
+    // Older loaders dropped blank filters; only those caches need a new key.
+    std::ifstream filters(in.filterPath);
+    std::string line;
+    while (std::getline(filters, line)) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) {
+            b += "blank-filter-v1";
+            break;
+        }
+    }
     return b;
 }
 

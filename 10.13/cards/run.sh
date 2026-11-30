@@ -7,11 +7,13 @@ _last_cmd=""
 trap '_last_cmd=${BASH_COMMAND}' DEBUG
 _on_exit() {
     local rc=$?
+    [[ -z "${NPU_UTIL_PID:-}" ]] || kill "${NPU_UTIL_PID}" 2>/dev/null || true
     [[ ${rc} -eq 0 ]] && return 0
     echo "" >&2
     echo "[FATAL] run.sh aborted: exit ${rc} at line ${BASH_LINENO[0]}" >&2
     echo "        last command: ${_last_cmd}" >&2
     echo "        (re-run with DEBUG=1 for stage checkpoints, DEBUG=2 for a full trace)" >&2
+    exit "${rc}"
 }
 trap _on_exit EXIT
 
@@ -133,16 +135,6 @@ WARMUP="${WARMUP:-5}"
 ROUND_ROBIN="${ROUND_ROBIN:-0}"
 # The contract's "固定任务分配" baseline. Only differs from dynamic when workers are NOT equally fast.
 STATIC_ASSIGN="${STATIC_ASSIGN:-0}"
-# Simulated NPU load fluctuation (contract: 模拟的 NPU 负载波动), two mechanisms: SLOW_CARDS is a
-# host-side delay, NPU_LOAD_CARDS is real contention from fr_npuload (prefer it for acceptance).
-# Do NOT enable both at once or the disturbance is counted twice.
-NPU_LOAD_CARDS="${NPU_LOAD_CARDS:-}"
-NPU_LOAD_DUTY="${NPU_LOAD_DUTY:-0.5}"
-NPU_LOAD_PERIOD_MS="${NPU_LOAD_PERIOD_MS:-1000}"
-NPU_LOAD_COMPUTE_WORKERS="${NPU_LOAD_COMPUTE_WORKERS:-1}"
-NPU_LOAD_COPY_WORKERS="${NPU_LOAD_COPY_WORKERS:-1}"
-NPU_LOAD_COPY_BUFFER_MB="${NPU_LOAD_COPY_BUFFER_MB:-256}"
-NPU_LOAD_COPY_GAP_MS="${NPU_LOAD_COPY_GAP_MS:-2.0}"
 SLOW_CARDS="${SLOW_CARDS:-}"
 SLOW_FACTOR="${SLOW_FACTOR:-2.0}"
 SLOW_PERIOD_MS="${SLOW_PERIOD_MS:-1000}"
@@ -464,6 +456,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# The acceptance flow requires correct results. Retired ablation/unsupported
+# Scatter diagnostics must fail explicitly instead of silently changing meaning.
+for retired_switch in OR_ABLATE BITLIST_ABLATE BITLIST_SCATTER NPUR_OR_ABLATE NPUR_BITLIST_ABLATE NPUR_BITLIST_SCATTER; do
+    if [[ -n "${!retired_switch:-}" && "${!retired_switch}" != "0" ]]; then
+        echo "[ERROR] ${retired_switch} is unsupported: result-corrupting ablation/Scatter diagnostics were removed." >&2
+        exit 2
+    fi
+done
+unset retired_switch
+
 if [[ "${EXTERNAL_SHARDS}" == "1" ]]; then
     if [[ "${SHARD_NUM}" -ne "${#SHARD_INDEX_LIST[@]}" ]]; then
         echo "[ERROR] SHARD_INDEX_DIRS has ${#SHARD_INDEX_LIST[@]} dir(s) but DEVICE_IDS has ${SHARD_NUM} id(s);" >&2
@@ -641,39 +643,7 @@ npu_util_start() {
         done
     ) &
     NPU_UTIL_PID=$!
-    trap '[[ -n "${NPU_UTIL_PID}" ]] && kill "${NPU_UTIL_PID}" 2>/dev/null' EXIT
     echo "[NPUUTIL] sampling AI Core usage for devices: ${NPU_UTIL_DEVS[*]}"
-}
-
-# Started just before the timed runs and killed right after, so it covers exactly them.
-NPU_LOAD_PID=""
-npu_load_start() {
-    [[ -n "${NPU_LOAD_CARDS}" ]] || return 0
-    local bin="${ROOT_DIR}/build/fr_npuload"
-    if [[ ! -x "${bin}" ]]; then
-        echo "[ERROR] NPU_LOAD_CARDS set but ${bin} is missing; rebuild with --compile 1." >&2
-        exit 1
-    fi
-    "${bin}" --devices "${NPU_LOAD_CARDS}" --duty "${NPU_LOAD_DUTY}" \
-             --period_ms "${NPU_LOAD_PERIOD_MS}" \
-             --compute_workers "${NPU_LOAD_COMPUTE_WORKERS}" \
-             --copy_workers "${NPU_LOAD_COPY_WORKERS}" \
-             --copy_buffer_mb "${NPU_LOAD_COPY_BUFFER_MB}" \
-             --copy_gap_ms "${NPU_LOAD_COPY_GAP_MS}" > "${RESULT_DIR}/log/npuload.log" 2>&1 &
-    NPU_LOAD_PID=$!
-    sleep 3  # let it allocate and reach steady state before the first timed query
-    if ! kill -0 "${NPU_LOAD_PID}" 2>/dev/null; then
-        echo "[ERROR] fr_npuload died on startup; see ${RESULT_DIR}/log/npuload.log" >&2
-        exit 1
-    fi
-    echo "[NpuLoad] real contention on cards ${NPU_LOAD_CARDS}: duty ${NPU_LOAD_DUTY} of every ${NPU_LOAD_PERIOD_MS}ms, ${NPU_LOAD_COMPUTE_WORKERS} compute + ${NPU_LOAD_COPY_WORKERS} copy worker(s) (pid ${NPU_LOAD_PID}, log: ${RESULT_DIR}/log/npuload.log)"
-}
-
-npu_load_stop() {
-    [[ -n "${NPU_LOAD_PID}" ]] || return 0
-    kill "${NPU_LOAD_PID}" 2>/dev/null || true
-    wait "${NPU_LOAD_PID}" 2>/dev/null || true
-    NPU_LOAD_PID=""
 }
 
 npu_util_stop() {
@@ -757,16 +727,8 @@ fi
 if [[ "${TARGET_QPS}" != "0" ]]; then
     brow "Load:" "open-loop, offered ${TARGET_QPS} qps (TARGET_QPS; latency measured from each query's arrival, so queueing counts)"
 fi
-if [[ -n "${NPU_LOAD_CARDS}" ]]; then
-    brow "Fluctuation:" "REAL contention on cards ${NPU_LOAD_CARDS} (NPU_LOAD_CARDS; fr_npuload takes Cube + HBM ${NPU_LOAD_DUTY} of every ${NPU_LOAD_PERIOD_MS}ms)"
-fi
 if [[ -n "${SLOW_CARDS}" ]]; then
     brow "Fluctuation:" "cards ${SLOW_CARDS} run ${SLOW_FACTOR}x slower for ${SLOW_DUTY} of every ${SLOW_PERIOD_MS}ms (SLOW_CARDS; host-side delay injection)"
-fi
-if [[ -n "${NPU_LOAD_CARDS}" && -n "${SLOW_CARDS}" ]]; then
-    echo "[ERROR] NPU_LOAD_CARDS and SLOW_CARDS are both set; the disturbance would be applied twice." >&2
-    echo "        Use NPU_LOAD_CARDS (real contention) for acceptance numbers, or SLOW_CARDS alone." >&2
-    exit 1
 fi
 bsep "optimizations"
 # Every row starts with two spaces + the CAPS env name, so what is ON can be grepped.
@@ -944,7 +906,6 @@ if [[ "${DO_COMPILE}" == "1" ]]; then
     echo "[Step] Building host tools..."
     run_build_tool cmake -S "${ROOT_DIR}/src" -B "${ROOT_DIR}/build" \
         -DASCEND_CANN_PACKAGE_PATH="${CANN}" \
-        -DSOC_VERSION="${SOC_VERSION}" \
         -DRAPIDJSON_INCLUDE_DIR="${RAPIDJSON_INCLUDE_DIR}" \
         -DNPUR_EXTRA_RPATH_DIRS="${RUNTIME_RPATH_DIRS}" \
         "${PROTOBUF_CMAKE_ARGS[@]}"
@@ -959,9 +920,9 @@ fi
 # one reads layout code 4 as a pair-encoded posting and computes K wrong.
 export NPUR_SPARSE_PACKED="${SPARSE_PACKED:-1}"
 
-require_executable "${ROOT_DIR}/build/fr_converter"
-require_executable "${ROOT_DIR}/build/fr_builder"
-require_executable "${ROOT_DIR}/build/fr_search"
+[[ "${DO_CONVERT_DATA}" != "1" ]] || require_executable "${ROOT_DIR}/build/fr_converter"
+[[ "${DO_BUILD_INDEX}" != "1" ]] || require_executable "${ROOT_DIR}/build/fr_builder"
+[[ "${DO_SEARCH}" != "1" ]] || require_executable "${ROOT_DIR}/build/fr_search"
 
 mkdir -p "${WORK_DIR}" "${RESULT_DIR}"
 
@@ -978,6 +939,9 @@ else
     SKIPPED_STEPS+=("query conversion")
 fi
 
+if [[ "${DO_SEARCH}" == "1" ]]; then
+    python3 "${ROOT_DIR}/tools/check_query_cache.py" "${QUERY_OUT_DIR}"
+fi
 QUERY_FVECS="${QUERY_OUT_DIR}/queries.fvecs"
 FILTER_FILE="${QUERY_OUT_DIR}/filters.txt"
 TOPK_FILE="${QUERY_OUT_DIR}/topk.txt"
@@ -1166,11 +1130,6 @@ echo "[Step] Index on disk:"
     npur_switch BITLIST_POSTING_MAJOR NPUR_BITLIST_POSTING_MAJOR "0"
     # Pools grow a block to the largest size EVER requested, not the current one. Set 0 for the old.
     export NPUR_POOL_HIGH_WATER="${POOL_HIGH_WATER:-1}"
-    # Scatter is a silent no-op on some CANN builds, so RECALL is the result here, not the timing.
-    # 1 = offsets as stored (bytes), 2 = halved to element indices.
-    if [[ -n "${BITLIST_SCATTER:-}" && "${BITLIST_SCATTER}" != "0" ]]; then
-        export NPUR_BITLIST_SCATTER="${BITLIST_SCATTER}"
-    fi
     # Needs NPUR_OVERLAP_POSTING=1, which alone skips these queries (~98% at a non-zero threshold).
     npur_switch OVERLAP_POSTING_BITLIST NPUR_OVERLAP_POSTING_BITLIST
     # [POOLSTAT] pool ids: 0 vector-score result, 1 filter result, 2 filter stack, 3 bitlist->bitset,
@@ -1211,17 +1170,6 @@ echo "[Step] Index on disk:"
     npur_switch CLASSIFY_FAST NPUR_CLASSIFY_FAST "${SPARSE_DIRECT}"
     # Defaults to SPARSE_DIRECT. 0 = the padded helper that walks the remainder with scalar GM reads.
     npur_switch OR_ALIGNED_COPY NPUR_OR_ALIGNED_COPY "${SPARSE_DIRECT}"
-    # OR_ABLATE=1|2|3 leaves one step out of ApplySparse; the three are strict subsets, so each piece
-    # is a difference between arms:
-    #   full - 1 = the placement loop   1 - 2 = the input DataCopy   3 = the floor
-    #   2 - 3 = AllocTensor, both queue round trips and FreeTensor
-    # WRONG RESULTS BY DESIGN: read only TextFilter_BitmapTextFilter_Kernel under --profile 2.
-    if [[ -n "${OR_ABLATE:-}" && "${OR_ABLATE}" != "0" ]]; then
-        export NPUR_OR_ABLATE="${OR_ABLATE}"
-        echo "[WARN] OR_ABLATE=${OR_ABLATE}: FilterOrOp is deliberately skipping work, so the"
-        echo "[WARN] filter results and the recall under it are WRONG BY DESIGN. Only the"
-        echo "[WARN] per-stage kernel timing is meaningful."
-    fi
     # OR nodes take their sparse postings encoded instead of converted; AND and NOT keep converting.
     # Automatically refused when GetMaxPostingLength exceeds the 16KB tile buffer (den >= ~0.021).
     npur_switch SPARSE_DIRECT NPUR_SPARSE_DIRECT
@@ -1229,12 +1177,6 @@ echo "[Step] Index on disk:"
     if [[ "${EXPR_STATS:-0}" == "1" ]]; then
         export NPUR_EXPR_STATS=1
         [[ -n "${EXPR_STATS_EVERY:-}" ]] && export NPUR_EXPR_STATS_EVERY="${EXPR_STATS_EVERY}"
-    fi
-    # WRONG RESULTS BY DESIGN: read only the per-stage kernel timing, never recall.
-    if [[ -n "${BITLIST_ABLATE:-}" && "${BITLIST_ABLATE}" != "0" ]]; then
-        export NPUR_BITLIST_ABLATE="${BITLIST_ABLATE}"
-        echo "[WARN] BITLIST_ABLATE=${BITLIST_ABLATE}: the bitlist->bitset kernel is deliberately"
-        echo "       incomplete. Results are WRONG; only the kernel timing is meaningful."
     fi
     if [[ "${LATENCY_DUMP:-0}" == "1" ]]; then
         search_args+=(--latency_dump "${RESULT_DIR}/log/per_query_latency.tsv")
@@ -1342,7 +1284,6 @@ echo "[Step] Index on disk:"
     npu_hbm_report before
     npu_hbm_sample_start
     npu_util_start
-    npu_load_start
     run_latency_lines=()
     for ((run = 1; run <= REPEAT; run++)); do
     run_suffix=""
@@ -1461,7 +1402,6 @@ PY
     [[ -n "${lat_line}" ]] && run_latency_lines+=("${lat_line}")
     echo "[Done] Search log: ${search_log}"
     done
-    npu_load_stop
     npu_util_stop
     npu_hbm_sample_stop
     npu_hbm_report after

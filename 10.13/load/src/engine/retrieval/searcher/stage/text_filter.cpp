@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include "acl/acl.h"
+#include "src/configuration/develop_configuration.h"
 #include "src/utils/env_switch.h"
 #include "ascend_device/aclrtlaunch_BitmapTextFilter.h"
 #include "ascend_device/aclrtlaunch_PostingBitListToSet.h"
@@ -19,7 +20,6 @@
 #include "src/full_recall/retrieval/searcher/runtime/stream_manager.h"
 
 namespace NpuRetrieval {
-static const bool PRINT_RES_ENABLE = false;
 
 // NPUR_POOL_POSTINGS=0: raw per-query aclrtMalloc/aclrtFree instead of the pool.
 static bool PoolPostingsEnabled() {
@@ -46,14 +46,6 @@ static uint32_t FilterFlags() {
         }
         if (npur_env::On("NPUR_OR_ALIGNED_COPY")) {
             f |= FILTER_FLAG_OR_ALIGNED_COPY;
-        }
-        // Not a bit: 1..3 pick which step of ApplySparse to leave out, in bits 8..10.
-        const char* ablate = std::getenv("NPUR_OR_ABLATE");
-        if (ablate != nullptr) {
-            const long level = strtol(ablate, nullptr, 10);
-            if (level > 0 && level <= OR_ABLATE_FLOOR) {
-                f |= (static_cast<uint32_t>(level) << FILTER_ABLATE_SHIFT) & FILTER_ABLATE_MASK;
-            }
         }
         return f;
     }();
@@ -91,27 +83,6 @@ static std::vector<uint8_t> BuildSparseDirectMask(const std::vector<uint32_t>& p
     size_t next = 0;
     for (size_t idx = 0; idx < postExpr.size(); idx++) {
         const uint32_t opType = postExpr[idx];
-        if (opType == FilterOpType::CONJUNCTION) {
-            if (idx + 1 >= postExpr.size()) {
-                LOG_ERROR("BuildSparseDirectMask: conj node truncated at " << idx);
-                return none;
-            }
-            const uint32_t partNum = postExpr[idx + 1];
-            if (partNum > postExpr.size() - idx - 2) {
-                LOG_ERROR("BuildSparseDirectMask: conj partNum " << partNum << " truncated at " << idx);
-                return none;
-            }
-            for (uint32_t i = 1; i <= partNum; i++) {
-                next += postExpr[idx + 1 + i];
-            }
-            // Keeps next <= postingNum, so `postingNum - next` below cannot wrap as a size_t.
-            if (next > postingNum) {
-                LOG_ERROR("BuildSparseDirectMask: conj node at " << idx << " overruns " << postingNum << " operands");
-                return none;
-            }
-            idx = idx + partNum + 1;
-            continue;
-        }
         if (opType != FilterOpType::AND && opType != FilterOpType::OR && opType != FilterOpType::NOT) {
             LOG_ERROR("BuildSparseDirectMask: invalid opType " << opType << " at " << idx);
             return none;
@@ -393,8 +364,7 @@ bool TextFilter::BatchCompute(const std::vector<QueryNode*> queryTrees, uint8_t*
     }
     uint32_t segmentsNum = m_dataTable->GetSegmentNum();
     uint32_t docNumPerSegment = m_dataTable->GetDocNumPerSegment();
-    LogContext logContext;
-    auto asyncContext = m_executor->CreateExecuteContext(logContext);
+    auto asyncContext = m_executor->CreateExecuteContext();
     uint32_t resultByteSize = docNumPerSegment / 8 * segmentsNum;
     for (size_t i = 0; i < queryTrees.size(); i++) {
         uint8_t* resultInDeviceNew = (uint8_t*)resultInDevice + resultByteSize * i;
@@ -935,14 +905,9 @@ bool TextFilter::PostingBitListToSet(const std::vector<std::vector<uint8_t>*>& p
                                 : "TextFilter_PostingBitListToSet_Kernel"};
         // NPUR_BITLIST_CLEAR_SPARSE=1: clear only the units written, not the full 16KB.
         static const uint32_t clearSparse = npur_env::On("NPUR_BITLIST_CLEAR_SPARSE") ? 1u : 0u;
-        // NPUR_BITLIST_ABLATE=1|2|3|4: skip one step. WRONG RESULTS BY DESIGN.
-        static const uint32_t ablate = npur_env::U32Capped("NPUR_BITLIST_ABLATE", 4, 0);
-        // NPUR_BITLIST_SCATTER=1: AscendC::Scatter, a silent no-op on dav_c220. Recall is the test.
-        // 1 = byte offsets as stored, 2 = halved to indices
-        static const uint32_t useScatter = npur_env::U32Capped("NPUR_BITLIST_SCATTER", 2, 0);
         ACLRT_LAUNCH_KERNEL(PostingBitListToSet)
         (blockDim, stream, deviceBitlistPostings, m_segmentByteSize, maxPostingLengthByte, deviceBitlistResultPostings,
-         formerNum, formerLength, tailNum, tailLength, clearSparse, ablate, useScatter);
+         formerNum, formerLength, tailNum, tailLength, clearSparse, 0u, 0u);
         if (!defer) {
             ret = aclrtSynchronizeStream(stream);
             if (ret != ACL_SUCCESS) {
@@ -1006,9 +971,6 @@ bool TextFilter::PostingBitListToSet(const std::vector<std::vector<uint8_t>*>& p
         }
     }
     releaseAddrs();
-    if (PRINT_RES_ENABLE && NpuRetrieval::Logger::GetLogLevel() <= log4cplus::DEBUG_LOG_LEVEL) {
-        PrintDevicePostings(devicePostings, postingsByteSize, postingsNum, segmentsNum, postings);
-    }
     return state;
 }
 
@@ -1116,9 +1078,6 @@ bool TextFilter::BitmapTextFilter(const std::vector<uint32_t>& postExpr, TextFil
     }
     StreamManager::GetInstance()->FreeStream(m_deviceId, stream);
 
-    if (PRINT_RES_ENABLE && NpuRetrieval::Logger::GetLogLevel() <= log4cplus::INFO_LOG_LEVEL) {
-        PrintFilterRes(resultInDevice);
-    }
 
     {
         RecordGuard guard{"TextFilter_BitmapTextFilter_teardown_free"};
@@ -1275,42 +1234,6 @@ bool TextFilter::CheckPostExprAndOrNode(const std::vector<uint32_t>& postExpr, u
     return true;
 }
 
-bool TextFilter::CheckPostExprConjNode(const std::vector<uint32_t>& postExpr, uint32_t& idx, uint32_t& postingRemained,
-                                       uint32_t& numInStack) {
-    size_t postExprLength = postExpr.size();
-    if (postExprLength <= (idx + 1)) {
-        LOG_ERROR("invalid conj node expr, postExpr invalid");
-        return false;
-    }
-    uint32_t postingNums = 0;
-    uint32_t partNum = postExpr[idx + 1];
-    if (partNum == 0) {
-        LOG_ERROR("invalid conj node expr, partNum is 0");
-        return false;
-    }
-    if (postExprLength <= (idx + 1 + partNum)) {
-        LOG_ERROR("invalid conj node expr, postExpr invalid");
-        return false;
-    }
-    for (size_t i = 2; i < partNum + 2; ++i) {  // postingNum entries start 2 positions after opType
-        const uint32_t& postingNum = postExpr[idx + i];
-        if (postingNum == 0) {
-            LOG_ERROR("invalid conj node expr, postingNum is 0");
-            return false;
-        }
-        postingNums += postExpr[idx + i];
-    }
-
-    if (postingRemained < postingNums) {
-        LOG_ERROR("invalid conj node expr, postingNum is not enough");
-        return false;
-    }
-    postingRemained -= postingNums;
-    numInStack += 1;
-    idx = idx + partNum + 1;
-    return true;
-}
-
 bool TextFilter::CheckPostExpr(const std::vector<uint32_t>& postExpr, const uint32_t postingNums) {
     uint32_t numInStack = 0;
     uint32_t postingRemained = postingNums;
@@ -1318,10 +1241,6 @@ bool TextFilter::CheckPostExpr(const std::vector<uint32_t>& postExpr, const uint
         uint32_t opType = postExpr[exprIdx];
         bool res = true;
         switch (opType) {
-            case FilterOpType::CONJUNCTION: {
-                res = CheckPostExprConjNode(postExpr, exprIdx, postingRemained, numInStack);
-                break;
-            }
             case FilterOpType::AND:
             case FilterOpType::OR: {
                 res = CheckPostExprAndOrNode(postExpr, exprIdx, postingRemained, numInStack);

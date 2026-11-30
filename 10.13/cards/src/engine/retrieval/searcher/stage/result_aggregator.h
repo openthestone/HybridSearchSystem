@@ -70,10 +70,6 @@ class ResultAggregator {
     void FreeAggregator(uint8_t* hostTOPKResult, uint8_t* hostDocLocation, GmBlock& docLocationInDeviceResultChunk,
                         GmBlock& resultNextInDeviceChunk, GmBlock& resultLocationNextInDeviceChunk);
 
-    bool AggregatorResultFill(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
-                              uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice, uint8_t* hostTOPKResult,
-                              uint8_t* hostDocLocation, uint32_t effectiveCount, uint32_t effectiveCountSmaller,
-                              std::shared_ptr<FullRecallResult>& fullRecallResult);
     bool AggregatorResultFillD2H(uint8_t* docScoreInDevice, uint8_t* docLocationInDeviceResult,
                                  uint8_t* resultNextInDevice, uint8_t* resultLocationNextInDevice,
                                  uint8_t* hostTOPKResult, uint8_t* hostDocLocation, uint32_t effectiveCount,

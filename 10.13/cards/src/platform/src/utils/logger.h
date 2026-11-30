@@ -3,7 +3,6 @@
  *
  * The real logger wraps log4cplus. `engine/` code uses:
  *   - LOG_DEBUG / LOG_INFO / LOG_WARN / LOG_ERROR (with `<<` streaming)
- *   - NpuRetrieval::Logger::Instance().Init(properties)
  *   - NpuRetrieval::Logger::GetLogLevel() compared against
  *     log4cplus::DEBUG_LOG_LEVEL / INFO_LOG_LEVEL
  *
@@ -29,8 +28,6 @@ enum LogLevelShim {
     INFO_LOG_LEVEL = 20000,
     WARN_LOG_LEVEL = 30000,
     ERROR_LOG_LEVEL = 40000,
-    FATAL_LOG_LEVEL = 50000,
-    OFF_LOG_LEVEL = 60000,
 };
 }  // namespace log4cplus
 
@@ -38,16 +35,6 @@ namespace NpuRetrieval {
 
 class Logger {
    public:
-    static Logger& Instance() {
-        static Logger instance;
-        return instance;
-    }
-
-    // Real signature takes a log.properties path; the stub ignores it.
-    bool Init(const std::string& /*properties*/ = "") {
-        return true;
-    }
-
     // Threshold: a message at level L is emitted when GetLogLevel() <= L.
     // Initialised from env NPUR_LOG_LEVEL (TRACE/DEBUG/INFO/WARN/ERROR),
     // defaulting to DEBUG. Set e.g. NPUR_LOG_LEVEL=WARN to silence the very
@@ -55,10 +42,6 @@ class Logger {
     static int GetLogLevel() {
         return LevelRef();
     }
-    static void SetLogLevel(int level) {
-        LevelRef() = level;
-    }
-
     static std::mutex& Mutex() {
         static std::mutex m;
         return m;

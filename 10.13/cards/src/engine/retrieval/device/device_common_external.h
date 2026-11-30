@@ -24,14 +24,6 @@ struct TextFilterContextData {
     uint32_t flags;
 };
 
-// Bits 8..10 carry NPUR_OR_ABLATE: skip one step of FilterOrOp::ApplySparse to price it. Every
-// non-zero value produces WRONG filter results by construction.
-const uint32_t FILTER_ABLATE_SHIFT = 8;
-const uint32_t FILTER_ABLATE_MASK = 0x7u << FILTER_ABLATE_SHIFT;
-const uint32_t OR_ABLATE_PLACE = 1;  // everything but the placement loop
-const uint32_t OR_ABLATE_COPY = 2;   // ... and not the input DataCopy either
-const uint32_t OR_ABLATE_FLOOR = 3;  // return as soon as K is known, before any queue
-
 // Bits 2..4 are free: OR_K_IN_POINTER, OR_BULK_TARGETS and OR_UNROLL_PLACE lived there.
 enum FilterFlag : uint32_t {
     // tileNum is always 1, so ApplySparse's per-unit tile bound is provably dead -- but it

@@ -68,6 +68,14 @@ std::chrono::steady_clock::time_point RunContext::arrivalOf(size_t queryIdx) con
                         std::chrono::duration<double>(static_cast<double>(queryIdx) / paceQps));
 }
 
+void RunContext::RecordQueryWindow(std::chrono::steady_clock::time_point start,
+                                    std::chrono::steady_clock::time_point end) {
+    const auto startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
+    const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+    std::printf("[QueryWindow] start_ns=%llu end_ns=%llu\n", static_cast<unsigned long long>(startNs),
+                static_cast<unsigned long long>(endNs));
+}
+
 void RunContext::ApplyFluctuation(int32_t deviceId, double serviceMs) {
     if (!fluctuate)
         return;
@@ -130,7 +138,13 @@ void RunContext::RunShardBody(uint32_t s, size_t start, size_t end, bool record)
         searcher.AddQuery(tree, queries[q % Q], topks[q]);
     }
     auto searchT0 = std::chrono::steady_clock::now();
-    shardOk[s] = searcher.BatchSearch(shardResults[s], FLAGS_vec_field, /*isMultiShard=*/true) ? 1 : 0;
+    if (FLAGS_pipeline || FLAGS_shard_group_size > 0) {
+        std::vector<NpuRetrieval::AggrDeviceResult> deviceResults;
+        shardOk[s] = searcher.BatchSearchDevice(FLAGS_vec_field, deviceResults) &&
+            searcher.BatchSearchExtract(deviceResults, shardResults[s], true);
+    } else {
+        shardOk[s] = searcher.BatchSearch(shardResults[s], FLAGS_vec_field, /*isMultiShard=*/true) ? 1 : 0;
+    }
     ApplyFluctuation(shardDevices[s],
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - searchT0).count());
     if (FLAGS_stream_merge && record && shardOk[s])

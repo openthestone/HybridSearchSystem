@@ -39,12 +39,11 @@ run test_recall_ref \
     "$repo/src/engine/core/number/trans_number.cpp" \
     -I"$work/inc" $STUBS $PRELUDE
 
-run bench_filter_eval "$repo/tools/bench_filter_eval.cpp" -pthread
+run test_filter_flat "$here/test_filter_flat.cpp"
 
 run test_record_io \
     "$here/test_record_io.cpp" \
     "$repo/src/engine/indexer/file/file_reader.cpp" \
-    "$repo/src/engine/indexer/file/memory_data_manager.cpp" \
     -I"$work/inc" $STUBS $PRELUDE
 
 echo "-----"

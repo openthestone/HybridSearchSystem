@@ -63,10 +63,6 @@ class DataTable {
         return m_postingFields;
     }
 
-    int32_t GetDeviceId() const {
-        return m_deviceId;
-    }
-
     NPURETRIEVAL_DECLARE_UNCOPYABLE(DataTable);
 
    private:
@@ -85,9 +81,7 @@ class DataTable {
     uint32_t m_docNumPerSegment{};
     uint32_t m_splitDocNumZn{};
     std::unordered_set<std::string> m_postingFields;
-    std::vector<std::string> m_vectorFields;
     uint32_t m_version{};
     uint8_t* m_docLocationInDevice{};
-    int32_t m_deviceId{-1};
 };
 }  // namespace NpuRetrieval

@@ -20,10 +20,7 @@ inline long long MsSince(const LoadClock::time_point& t0) {
 }  // namespace
 
 bool DataTable::ResolveDataDir(const std::string& dataDir, std::string& realDataDir) {
-    if (!GetRealFilePath(dataDir, realDataDir)) {
-        LOG_ERROR("GetRealFilePath check failed.");
-        return false;
-    }
+    GetRealFilePath(dataDir, realDataDir);
     std::error_code ec;
     if (!std::filesystem::exists(realDataDir, ec)) {
         LOG_ERROR("input path not exists. file path:" << realDataDir);
@@ -42,7 +39,6 @@ bool DataTable::LoadData(const int32_t deviceId, const std::string& dataDir) {
         LOG_ERROR("aclrtSetDevice fail, deviceId is:" << deviceId << " error code is:" << ret);
         return false;
     }
-    m_deviceId = deviceId;
     auto stageT0 = LoadClock::now();
     Building::Meta::IndexMeta indexMeta;
     if (!LoadIndexMeta(realDataDir, indexMeta)) {
@@ -89,7 +85,7 @@ bool DataTable::LoadData(const int32_t deviceId, const std::string& dataDir) {
     const long long vectorMs = MsSince(stageT0);
 
     stageT0 = LoadClock::now();
-    m_postingData = std::make_unique<PostingData>(m_version, m_segmentNum, realDataDir, m_docNum, m_docNumPerSegment);
+    m_postingData = std::make_unique<PostingData>(m_version, m_segmentNum, realDataDir, m_docNumPerSegment);
     for (auto& fieldName : indexMeta.schema().posting()) {
         if (!m_postingData->AddFieldData(fieldName)) {
             LOG_ERROR("Load posting fail");

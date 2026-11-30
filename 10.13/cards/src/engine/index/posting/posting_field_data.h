@@ -91,7 +91,6 @@ class PostingFieldData {
     // Load-time attribution, summed across this field's segments; see AddSegment.
     long long m_dictUs{0};     // per-token dictionary walk
     long long m_bulkUs{0};     // the one bulk read of the postings region
-    uint64_t m_tokenTotal{0};  // token entries walked, to size the per-token cost
    public:
     long long DictUs() const {
         return m_dictUs;
@@ -99,10 +98,6 @@ class PostingFieldData {
     long long BulkUs() const {
         return m_bulkUs;
     }
-    uint64_t TokenTotal() const {
-        return m_tokenTotal;
-    }
-
    private:
     uint8_t* m_devicePostingData{};
     uint32_t m_segmentNum{};

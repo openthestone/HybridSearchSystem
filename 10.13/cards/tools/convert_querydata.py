@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import struct
 import sys
@@ -61,13 +62,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--syntax-filter-key", default="syntax_filter")
     parser.add_argument("--strict", action="store_true", help="Fail on the first invalid query instead of skipping it")
     return parser.parse_args()
-
-
-def read_exact_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return -1
 
 
 def load_tag_map(path: Path) -> Dict[str, int]:
@@ -281,7 +275,8 @@ def parse_one_query(
     expected_dim: Optional[int],
 ) -> Tuple[List[float], str, int]:
     result_num = root.get(args.result_num_key)
-    if not isinstance(result_num, int) or isinstance(result_num, bool) or result_num <= 0:
+    if (not isinstance(result_num, int) or isinstance(result_num, bool)
+            or not 0 < result_num <= 2147483647):
         raise ValueError(f"line {line_no}: missing or invalid {args.result_num_key}")
 
     main_tier = root.get(args.main_tier_key)
@@ -296,16 +291,30 @@ def parse_one_query(
     except json.JSONDecodeError as exc:
         raise ValueError(f"line {line_no}: invalid inner json_query: {exc}") from exc
 
+    # The standalone harness cannot execute additional Falcon tiers or query nodes.
+    # Reject them instead of silently benchmarking a different, less constrained query.
+    if not isinstance(inner, dict) or inner.keys() != {args.vector_node_key} or root.get("supplement_tier"):
+        raise ValueError(f"line {line_no}: unsupported combined Falcon query")
     vector_node = inner.get(args.vector_node_key)
     if not isinstance(vector_node, dict):
         raise ValueError(f"line {line_no}: missing vector node")
+    if "pre_filter" in vector_node:
+        raise ValueError(f"line {line_no}: unsupported Falcon pre_filter")
+    vector_topk = vector_node.get(args.result_num_key, result_num)
+    if isinstance(vector_topk, bool) or not isinstance(vector_topk, int) or vector_topk != result_num:
+        raise ValueError(f"line {line_no}: Falcon vector and root result_num differ")
     vec_json = vector_node.get(args.vector_value_key)
     if not isinstance(vec_json, list):
         raise ValueError(f"line {line_no}: missing vector values")
     try:
         vector = [float(v) for v in vec_json]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"line {line_no}: vector contains non-numeric values") from exc
+
+    if not vector or any(isinstance(v, bool) for v in vec_json):
+        raise ValueError(f"line {line_no}: vector must contain numeric values")
+    if any(not math.isfinite(v) or abs(v) > 3.4028234663852886e38 for v in vector):
+        raise ValueError(f"line {line_no}: vector contains non-finite or out-of-float32-range values")
 
     if expected_dim is not None and len(vector) != expected_dim:
         raise ValueError(f"line {line_no}: vector dim {len(vector)} != expected dim {expected_dim}")
@@ -396,6 +405,7 @@ def main() -> int:
     write_lines(topk_out, topks)
 
     manifest = {
+        "query_semantics_version": "standalone-vector-v2",
         "source_query": str(query_path),
         "source_tag_map": str(tag_map_path),
         "source_dataset": str(dataset_path) if dataset_path.exists() else None,

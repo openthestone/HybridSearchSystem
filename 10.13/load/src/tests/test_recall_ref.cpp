@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #include "src/harness/query/filter_expr.h"
 #include "src/harness/recall/recall_ref.h"
@@ -125,6 +126,29 @@ void RunCase(const char* name, uint64_t docNum, uint32_t dim, size_t nq, int top
     std::printf("  %-34s nq=%zu refs=%zu 空=%zu 不一致=%zu\n", name, nq, refTotal, emptyRefs, mismatched);
 }
 
+void CheckCacheMigration() {
+    char path[] = "/tmp/npur-recall-cache-XXXXXX";
+    const int fd = mkstemp(path);
+    Check(fd >= 0, "create reference cache fixture");
+    if (fd < 0)
+        return;
+    close(fd);
+    npur_harness::RecallRefInputs inputs;
+    inputs.nq = 2;
+    inputs.numQueriesFlag = 2;  // a prefix of a longer query/filter file
+    const std::string fingerprint = npur_harness::RecallFingerprint(inputs);
+    std::string oldFingerprint = fingerprint;
+    const uint32_t oldVersion = 2;
+    std::memcpy(oldFingerprint.data(), &oldVersion, sizeof(oldVersion));
+    std::vector<std::unordered_set<int64_t>> refs = {{2}, {7}}, loaded;
+    Check(npur_harness::WriteRecallRef(path, oldFingerprint, refs), "write old prefix cache");
+    Check(!npur_harness::LoadRecallRef(path, fingerprint, 2, loaded), "old random-prefix references must be invalidated");
+    Check(npur_harness::WriteRecallRef(path, fingerprint, refs), "write corrected reference cache");
+    Check(npur_harness::LoadRecallRef(path, fingerprint, 2, loaded) && loaded == refs,
+          "corrected reference cache remains reusable");
+    unlink(path);
+}
+
 }  // namespace
 
 int main() {
@@ -138,6 +162,7 @@ int main() {
     RunCase("K 大于命中数", 600, 64, 32, 5000, 0, false);
     RunCase("批内只有一条查询", 4000, 64, 1, 40, 3, false);
     RunCase("查询数多于文档数", 300, 64, 400, 20, 4, false);
+    CheckCacheMigration();
 
     if (g_failures == 0)
         std::printf("test_recall_ref: OK\n");

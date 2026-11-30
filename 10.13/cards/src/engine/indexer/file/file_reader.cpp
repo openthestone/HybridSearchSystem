@@ -1,7 +1,6 @@
 #include "file_reader.h"
 #include <fstream>
 #include "src/utils/logger.h"
-#include "memory_data_manager.h"
 
 namespace NpuRetrieval {
 bool ReadAndDoTask(const std::string& inputPath,
@@ -49,48 +48,5 @@ bool ReadAndDoTask(const std::string& inputPath,
     return true;
 }
 
-bool ReadAndDoTaskFromMemory(const std::string& fieldName, uint32_t segmentId,
-                             std::function<bool(GlobalDocID, uint32_t, uint32_t, const uint8_t*, size_t)> task) {
-    auto dataPtr = MemoryDataManager::Instance()->GetFieldData(fieldName, segmentId);
-    if (!dataPtr) {
-        LOG_ERROR("Field data not found in memory: " << fieldName << "_" << segmentId);
-        return false;
-    }
-    const std::vector<uint8_t>& data = *dataPtr;
-    size_t offset = 0;
-    if (data.size() < sizeof(uint32_t)) {
-        LOG_ERROR("Invalid data format - missing count header");
-        return false;
-    }
-    uint32_t count = *reinterpret_cast<const uint32_t*>(data.data());
-    offset += sizeof(uint32_t);
-    LOG_DEBUG("read memory data field:" << fieldName << " segment:" << segmentId << " doc count:" << count);
-    for (uint32_t i = 0; i < count; i++) {
-        if (offset + sizeof(uint32_t) > data.size()) {
-            LOG_ERROR("Invalid data format - missing length");
-            return false;
-        }
-        uint32_t len = *reinterpret_cast<const uint32_t*>(data.data() + offset);
-        offset += sizeof(uint32_t);
-        if (offset + sizeof(GlobalDocID) > data.size()) {
-            LOG_ERROR("Invalid data format - missing gdocid");
-            return false;
-        }
-        GlobalDocID gdocid = *reinterpret_cast<const GlobalDocID*>(data.data() + offset);
-        offset += sizeof(GlobalDocID);
-        uint32_t pbLen = len - sizeof(GlobalDocID);
-        if (offset + pbLen > data.size()) {
-            LOG_ERROR("Invalid data format - missing pb data");
-            return false;
-        }
-        // pass a pointer to avoid copying the string
-        if (!task(gdocid, i, count, data.data() + offset, pbLen)) {
-            LOG_ERROR("ReadAndDoTask execution failed");
-            return false;
-        }
-        offset += pbLen;
-    }
-    LOG_DEBUG("Successfully processed " << count << " docs from memory");
-    return true;
-}
+
 }  // namespace NpuRetrieval

@@ -1,6 +1,7 @@
-// fr_search: drive FullRecallSearcher directly, bypassing the online-serving layer.
-//   fr_search --index_dir DIR --query_file hw_queries.fvecs --filter_file filter_expr_600.txt \
-//             --dataset_hw dataset_HW.bin --recall_queries 20 --topk 100 --num_queries 10000
+/* fr_search: drive FullRecallSearcher directly, bypassing the online-serving layer.
+ *   fr_search --index_dir DIR --query_file hw_queries.fvecs --filter_file filter_expr_600.txt
+ *             --dataset_hw dataset_HW.bin --recall_queries 20 --topk 100 --num_queries 10000
+ */
 
 #include <gflags/gflags.h>
 
@@ -103,6 +104,7 @@ DEFINE_uint64(cpu_doc_offset, 0,
               "absolute source-doc offset of this shard index in dataset_HW.bin; the reference "
               "scans [cpu_doc_offset, cpu_doc_offset+docNum) and returns absolute ids, matching an "
               "index built with converter --doc_offset. 0 = whole/prefix.");
+DEFINE_double(min_recall, 0.99, "minimum mean CPU recall in [0,1]; verification failures return nonzero");
 DEFINE_bool(recall_fp32, false,
             "compute the CPU recall reference in full FP32, without rounding the vectors through "
             "FP16 first, so it also charges the FP16 quantization itself. Use a DIFFERENT "
@@ -124,6 +126,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: fr_search --index_dir DIR --query_file q.fvecs [--filter_file f.txt] [...]\n"
                      "   or: fr_search --shard_index_dirs d0,d1 --device_ids 0,1 --query_file q.fvecs [...]\n");
+        return 1;
+    }
+
+    if (FLAGS_target_qps > 0.0 && (FLAGS_round_robin || FLAGS_pipeline || FLAGS_shard_group_size > 0)) {
+        LOG_ERROR("target_qps pacing is supported only by the serial scheduler");
         return 1;
     }
 
@@ -193,8 +200,8 @@ int main(int argc, char** argv) {
     if (FLAGS_mem_report)
         PrintMemReport(shardDevices, memBase, memLoad, SampleMem(shardDevices), ReadHostKb("VmHWM:"));
 
-    CheckRecall(rc.queries, rc.filters, rc.haveFilters, rc.topks, rc.resultDocIds, docNum, rc.nq);
+    const bool valid = CheckRecall(rc.queries, rc.filters, rc.haveFilters, rc.topks, rc.resultDocIds, docNum, rc.nq);
 
     aclFinalize();
-    return 0;
+    return valid ? 0 : 2;
 }

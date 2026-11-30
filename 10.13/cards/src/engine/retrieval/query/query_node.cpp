@@ -1,9 +1,6 @@
 #include "query_node.h"
-#include <string>
 #include "src/utils/logger.h"
 namespace NpuRetrieval {
-const uint32_t kIndentWidth = 4;
-
 void QueryNode::AdjustNode(const std::unordered_set<std::string>& postingFields) {
     // recurse into each child first, then drop the ones that end up invalid
     for (auto iter = m_children.begin(); iter != m_children.end();) {
@@ -29,12 +26,4 @@ void QueryNode::AddChild(std::unique_ptr<QueryNode>& child) {
     m_children.emplace_back(std::move(child));
 }
 
-void QueryNode::PrintTree(uint32_t indent) const {
-    LOG_DEBUG("" << std::string(indent, ' ') << "└── " << GetName());
-    for (const auto& child : m_children) {
-        if (child != nullptr) {
-            child->PrintTree(indent + kIndentWidth);  // indent for alignment
-        }
-    }
-}
 }  // namespace NpuRetrieval

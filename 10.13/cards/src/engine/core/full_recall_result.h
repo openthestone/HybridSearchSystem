@@ -1,8 +1,6 @@
 #pragma once
 #include <cstdint>
 #include <vector>
-#include <atomic>
-#include <memory>
 
 namespace NpuRetrieval {
 
@@ -23,8 +21,6 @@ struct GmBlock {
     GmPoolName poolName;
     char* data;     // pointer to the actual device memory
     uint32_t size;  // size of the chunk in bytes
-    // aggregator read-count; when it reaches 0 all data has been consumed
-    std::shared_ptr<std::atomic<uint32_t>> readCount = nullptr;
 };
 
 struct ScoreWithIndex {
@@ -45,7 +41,5 @@ struct FullRecallResult {
     std::vector<float> scores;
     std::vector<int64_t> docIds;
 
-    uint32_t scoreResultIndex = 0;
-    std::shared_ptr<GmBlock> resultChunk = nullptr;
 };
 }  // namespace NpuRetrieval

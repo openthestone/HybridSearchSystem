@@ -1,27 +1,25 @@
-# port/tests — host-side unit tests
+# load 主机回归
 
-Pure C++17 tests for the correctness-critical, NPU-independent code the port
-layer adds. No CANN / protobuf / NPU needed, so they run on the local dev box
-**and** the server.
+从 `10.13/load` 目录运行以下命令；无需 CANN 或 NPU，C++ 测试使用 C++17。
 
 ```bash
-bash port/tests/run_tests.sh          # builds + runs all; exits non-zero on failure
+bash src/tests/run_tests.sh
+python3 -B src/tests/test_harness_correctness.py
+python3 -B src/tests/test_report.py
+python3 -B src/tests/test_fixed_npu_load.py
+python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-## What's covered
+- `run_tests.sh`：过滤表达式、查询文件、HYDSET2 数据、FP16/FP32 CPU 真值与过滤压平的逐位一致性自测；只运行纯自测程序。
+- `test_harness_correctness.py`：真实 group 调度、固定/动态分配、流水/线程池/并行提取/预取组合、设备与提取失败传播、预热失败、查询/过滤/Top-K 对齐；仅设备边界使用替身。
+- `test_report.py`：真实 CPU 召回与缓存、重复/越界/缺失 ID 和错误过滤结果、负载就绪握手。
+- `test_fixed_npu_load.py`：固定卡占空周期、多卡完整加压、资源释放与错误传播；使用 ACL 替身和 ASan/UBSan。轮换负载已移除，显式请求会报错。
+- `tools/test_*.py`：真实脚本参数与组数矩阵、可选无负载对照、ABBA 顺序、三次独立检索共用负载进程、独立查询窗口覆盖及验收退出码。
 
-| test | target | what it pins |
-|---|---|---|
-| `test_filter_expr` | [filter_expr.h](../harness/query/filter_expr.h) | parser precedence (NOT>AND>OR), parens, n-ary AND/OR, `NOT` of groups, empty=match-all, malformed→parse-error; and that the tag-set evaluator and the bitmap evaluator **always agree** (incl. boundary tags 0 / 63 / 64 / 35839). |
-| `test_query_io` | [query_io.h](../harness/query/query_io.h) | `.fvecs` loader: headered `[i32 rows][i32 dim][floats]` (hw_queries.fvecs) vs per-vector standard fvecs; dim=64; missing/truncated/too-small files don't crash. |
-| `test_record_io` | [record_io.h](../common/record_io.h) | the builder-input record envelope round-trips through new/'s **actual** `TianjiEngine::ReadAndDoTask` (compiled from `new/build/file/`): gdocid (incl. > 2³²) and payload bytes (incl. empty + binary/NUL) come back exactly. This locks the `fr_converter` → `fr_builder` on-disk contract to the real reader. |
+正式流程为根目录 `setup.sh` 准备公共查询、索引、CPU 真值并编译本模块，再由根目录 `load.sh` 启动。`tools/exp.sh` 只保留 `compile` 和 `load`；本模块不再包含数据转换器、建库器、索引加载实验或其他查询调度器。准备查询应使用根目录 `scripts/refresh_queries.sh`。
 
-## Notes / limits
+本地主机回归不覆盖 AscendC 编译及真实设备执行。服务器测试仍要求完整语料 ID 覆盖、全部查询 CPU 召回与实际负载覆盖校验。
 
-- These test the **host logic** (parsing, file formats, envelope). The NPU path
-  (MMad scoring, bitmap filter, TopK, aggregator) and the protobuf `Section`
-  encoding are validated on the server via the end-to-end run + the CPU
-  brute-force recall self-check in `fr_search` (see [../README.md](../README.md)).
-- The filter **semantics caveat** (new/ drops a term whose token is absent from
-  the index; the CPU reference treats an absent tag as false — they agree only on
-  a full-corpus index) is documented in `filter_expr.h` and the top-level TODO.
+本轮按实际入口收敛了 group 候选结果模型，保留固定/动态、流水、线程池、预取和并行提取路径。
+旧 `OR_ABLATE`、`BITLIST_ABLATE` 与不受910B支持的 `BITLIST_SCATTER` 实验链已移除；非零请求在启动前报错。
+旧八卡辅助入口及其独占测试已删除，正式负载统一由根 `load.sh` 配置。

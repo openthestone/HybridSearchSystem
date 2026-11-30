@@ -56,8 +56,6 @@ void CollectFilterTerms(const FilterNode* n, std::vector<uint64_t>& tags) {
 
 const char* FilterOpName(uint32_t op) {
     switch (op) {
-        case NpuRetrieval::CONJUNCTION:
-            return "CONJUNCTION";
         case NpuRetrieval::AND:
             return "AND";
         case NpuRetrieval::OR:
@@ -84,24 +82,6 @@ std::string PostExprToText(const std::vector<uint32_t>& postExpr) {
     bool first = true;
     for (size_t i = 0; i < postExpr.size();) {
         const uint32_t op = postExpr[i++];
-        if (op == NpuRetrieval::CONJUNCTION) {
-            if (i >= postExpr.size()) {
-                oss << "CONJUNCTION(<truncated>)";
-                break;
-            }
-            const uint32_t partNum = postExpr[i++];
-            if (!first)
-                oss << ' ';
-            first = false;
-            oss << "CONJUNCTION(parts=" << partNum << ",postings=[";
-            for (uint32_t p = 0; p < partNum && i < postExpr.size(); ++p, ++i) {
-                if (p != 0)
-                    oss << ',';
-                oss << postExpr[i];
-            }
-            oss << "])";
-            continue;
-        }
         if (i + 1 >= postExpr.size()) {
             if (!first)
                 oss << ' ';
@@ -232,9 +212,7 @@ bool GetEffectivePostExpr(const std::shared_ptr<NpuRetrieval::DataTable>& dataTa
     {
         std::shared_lock<std::shared_mutex> lock(tree->m_adjustNodeMutex);
         const NpuRetrieval::QueryNodeType rootType = tree->GetNodeType();
-        const bool leafRoot = rootType == NpuRetrieval::QueryNodeType::TermNode ||
-                              rootType == NpuRetrieval::QueryNodeType::TermsNode ||
-                              rootType == NpuRetrieval::QueryNodeType::OrTermsNode;
+        const bool leafRoot = rootType == NpuRetrieval::QueryNodeType::TermNode;
         if (!leafRoot && tree->GetChildrenNum() == 0) {
             matchAll = true;
             return true;

@@ -4,7 +4,7 @@
  *
  * The cards do not share a NUMA node (card 0 off node4, card 1 off node2 on the 2-card box), so a
  * process-wide `taskset` is remote to at least one of them and its H2D/D2H crosses QPI.
- * Linux only; everything here is a no-op elsewhere.
+ * Linux target, matching the Bash/CANN acceptance workflow.
  */
 #pragma once
 

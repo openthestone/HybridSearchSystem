@@ -4,18 +4,11 @@
 #include "src/utils/env_switch.h"
 #include "src/full_recall/core/constant_definition.h"
 #include "src/full_recall/core/log_definition.h"
-#include "configuration/develop_configuration.h"
+#include "src/configuration/develop_configuration.h"
 #include "src/utils/performance_recorder.h"
 #include "src/full_recall/retrieval/searcher/runtime/stream_manager.h"
 #include "ascend_device/aclrtlaunch_kernel_vector_mmad.h"
 
-#ifdef ASCENDC_CPU_DEBUG
-#include "tikicpulib.h"
-extern "C" __global__ __aicore__ void kernel_vector_mmad(GM_ADDR queryMatrix, GM_ADDR docMatrix, GM_ADDR resultMatrix,
-                                                         uint16_t m, uint16_t mOut, uint32_t n, uint16_t k,
-                                                         uint16_t b1N, uint16_t b2N, uint32_t zNSegLen,
-                                                         uint32_t blockLength)
-#endif
 
     namespace NpuRetrieval {
 
@@ -91,18 +84,6 @@ extern "C" __global__ __aicore__ void kernel_vector_mmad(GM_ADDR queryMatrix, GM
         size_t resultInDeviceSize = extendDocNum * resultRows * sizeof(float);
 
         size_t queryAllSize = extendQueryNum * queryDimension * sizeof(uint16_t);  // uint16_t represent half
-        bool state = true;
-#ifdef ASCENDC_CPU_DEBUG
-        uint16_t* queryInDevice = (uint16_t*)AscendC::GmAlloc(queryAllSize);
-        for (uint32_t i = 0; i < queryVectors.size(); i++) {
-            queryInDevice[i] = queryVectors[i];
-        }
-        resultChunk.data = (uint16_t*)AscendC::GmAlloc(resultInDeviceSize);
-        kernel_vector_mmad(queryInDevice, fieldData->GetFieldDataInDevice(), resultChunk.data,
-                           static_cast<uint16_t>(extendQueryNum), static_cast<uint16_t>(resultRows), extendDocNum,
-                           static_cast<uint16_t>(queryDimension), b1N, b2N, splitDocNumZn, blockDocNum);
-        AscendC::GmFree((void*)queryInDevice);
-#else
     uint8_t* queryInDevice = nullptr;
     GmBlock queryChunk{GmPoolName::SCORER_QUERY_POOL, nullptr, 0};
     // Whichever way it was taken, this is the one way it goes back.
@@ -160,11 +141,10 @@ extern "C" __global__ __aicore__ void kernel_vector_mmad(GM_ADDR queryMatrix, GM
     launch.queryInDevice = queryInDevice;
     launch.queryChunk = queryChunk;
     launch.launched = true;
-#endif
         LOG_DEBUG("finish vector scoring by mmad, query num: "
                   << queryNum << ", extend query num: " << extendQueryNum << ", query dimension: " << queryDimension
                   << ", fieldName: " << fieldName << ", doc num: " << docNum << ", extend doc num: " << extendDocNum);
-        return state;
+        return true;
     }
 
     bool VectorScorerMmad::BatchComputeSync(ScorerLaunch & launch) {
@@ -173,7 +153,6 @@ extern "C" __global__ __aicore__ void kernel_vector_mmad(GM_ADDR queryMatrix, GM
         }
         RecordGuard guard{"VectorScorerMmad Sync"};
         bool state = true;
-#ifndef ASCENDC_CPU_DEBUG
         {
             RecordGuard guard{"VectorScorerMmad Kernel Sync"};
             aclError ret = aclrtSynchronizeStream(launch.stream);
@@ -188,7 +167,6 @@ extern "C" __global__ __aicore__ void kernel_vector_mmad(GM_ADDR queryMatrix, GM
         } else {
             CHECK_ACL_ONLY_LOG(aclrtFree(launch.queryInDevice));
         }
-#endif
         launch = ScorerLaunch{};
         return state;
     }

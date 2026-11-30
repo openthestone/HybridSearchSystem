@@ -8,9 +8,6 @@
 #                          默认 group_pipeline
 #                          CARDS_PER_GROUP=<每组几张卡>  DEVICE_IDS=<用哪几张卡>
 #                          MODE=round_robin 另需 FULL_INDEX_DIR=<每卡一份的完整索引>
-#   tools/exp.sh load      固定任务分配 vs 动态分配，无负载/有负载，看吞吐
-#   tools/exp.sh index     索引加载时间（含每分片）+ 大小按后缀拆分。单次运行。
-#                          PARALLEL_LOAD=0|1（默认 1）
 #   tools/exp.sh size      只量索引大小，不跑检索；给两个目录出百分比
 #   tools/exp.sh build     建索引：转查询 + 转数据 + 建库，完事打大小。已有索引要 FORCE=1
 #                          SHARDS=<把语料切几份>  DENSITY_THRESHOLD=<阈值>  DOCS=<文档数>
@@ -27,19 +24,14 @@
 #   dtach -n /tmp/exp-latency.dtach bash -c 'tools/exp.sh latency > logs/latency.log 2>&1'
 #
 # 默认指向校内两卡的 v3；覆盖用的变量名和 run.sh 一致，写在前面写在后面都行。
-# RUNS_DIR / WORK_DIR 若设在数据目录之外，须写在场景名后面，以便区分显式配置和环境继承：
-#   DEVICE_IDS=0,1,2,3,4,5,6,7 CARDS_PER_GROUP=2 tools/exp.sh load
-#   tools/exp.sh load DEVICE_IDS=0,1,2,3,4,5,6,7 CARDS_PER_GROUP=2
-#
-# load 是对照实验：两种配置的先后顺序排成回文（A B B A），抵消机器的线性漂移；同一种配置
-# 两个样本之间的差就是这一格能分辨的下限，效应比它小就不算数。这两条来自
-# tools/run-8card-load-ab.sh，别改。latency / index 是单次测量，不适用。
+# RUNS_DIR / WORK_DIR 若设在数据目录之外，须写在场景名后面，以便区分显式配置和环境继承。
 set -uo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SCENARIO="${1:-}"; [[ $# -gt 0 ]] && shift
-[[ -n "${SCENARIO}" ]] || { sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }
+[[ -n "${SCENARIO}" ]] || { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1; }
 
+# 自定义路径示例：tools/exp.sh latency WORK_DIR=/data/work RUNS_DIR=/data/runs
 # 变量写在场景名后面也行：tools/exp.sh build DENSITY_THRESHOLD=0，和写在前面等价。
 # 名册里有几个（HBM_SAMPLE / NPU_UTIL / TARGET_QPS / SLOW_CARDS）本脚本自己不用，是 run.sh
 # 从环境里读的；env 不带 -i，所以导出后会继承下去。
@@ -48,13 +40,10 @@ SCENARIO="${1:-}"; [[ $# -gt 0 ]] && shift
 KNOBS="ROOT DATA_ROOT RUNS_DIR DENSITY_THRESHOLD WORK_DIR DATASET_FILE QUERY_OUT_DIR
        DEVICE_IDS DOCS DOC_NUM_PER_SEGMENT NUM_QUERIES WARMUP
        RECALL_QUERIES MEM_REPORT RECALL_REF_FILE CARDS_PER_GROUP INDEX_DIRS FULL_INDEX_DIR
-       HBM_BUDGET_MIB
-       TASKSET_CPUS CARD_CPUS LOG_DIR PARSE_LOG ROUNDS NOTIFY NPU_LOAD_CARDS DROP_CACHES
-       MODE ARMS BATCH_SIZE BATCH_SIZES CARD_SETS REPEAT SHARDS FORCE COMPILE
+       TASKSET_CPUS CARD_CPUS LOG_DIR PARSE_LOG NOTIFY DROP_CACHES
+       MODE BATCH_SIZE BATCH_SIZES CARD_SETS REPEAT SHARDS FORCE COMPILE
        CONVERT_QUERY PARALLEL_LOAD RECALL_REF
        HBM_SAMPLE NPU_UTIL TARGET_QPS SLOW_CARDS TAG_MAP_FILE QUERYDATA_FILE
-       NPU_LOAD_DUTY NPU_LOAD_PERIOD_MS NPU_LOAD_COMPUTE_WORKERS NPU_LOAD_COPY_WORKERS
-       NPU_LOAD_COPY_GAP_MS NPU_LOAD_COPY_BUFFER_MB
        RAPIDJSON_INCLUDE_DIR"
 CLI_RUNS_DIR=0
 CLI_WORK_DIR=0
@@ -113,6 +102,7 @@ RECALL_REF_FILE="${RECALL_REF_FILE-${RUNS_DIR}/recall_ref.bin}"
 # CARDS_PER_GROUP 是这里配置的每组卡数，写进 run.sh 的 SHARD_GROUP_SIZE。
 # 同名会分不清"这里配的值"和"这一次实际传的值"：MODE=serial 就是要传 0 而不是配置里的 2。
 CARDS_PER_GROUP="${CARDS_PER_GROUP:-2}"
+[[ "${CARDS_PER_GROUP}" =~ ^[1-9][0-9]*$ ]] || { echo "[错误] CARDS_PER_GROUP must be positive" >&2; exit 1; }
 # 默认列一个组的分片。分组路径下 run.sh 会把这一组复制到每个组（run.sh:188），serial /
 # pipeline 则要求条数等于卡数，对不上 run.sh:440 会直接报错。
 shard_dir_list() {   # <几份>
@@ -142,9 +132,7 @@ TASKSET_CPUS="${TASKSET_CPUS-0-23}"        # 线程迁移是本机 p99 波动的
 # 一张卡是远程的（cpu_affinity.cpp:18）。run.sh 从环境读，这里只为透传。
 CARD_CPUS="${CARD_CPUS:-}"
 LOG_DIR="${LOG_DIR:-${ROOT}/logs}"
-ROUNDS="${ROUNDS:-2}"                      # load 档每种配置跑几个样本
 NOTIFY="${NOTIFY:-0}"                      # 1=仅在最后一次运行结束后发一封邮件
-NPU_LOAD_CARDS="${NPU_LOAD_CARDS:-}"       # load 档用；空则取 0 号卡，见下
 DROP_CACHES="${DROP_CACHES:-0}"            # 1=每次运行前清页缓存，量冷加载用；清的是整机的，要 root
 CARD_COUNT="$(awk -F, '{print NF}' <<< "${DEVICE_IDS}")"
 
@@ -170,8 +158,6 @@ arm_env() {   # 配置名 -> 要覆盖的赋值。调度三个开关一律显式
         pipeline)          echo "SHARD_GROUP_SIZE=0 PIPELINE=1 ROUND_ROBIN=0" ;;
         # 轮转没有跨卡 merge，ratio<1 会直接砍召回，run.sh:151 也会强制回 1.0；这里显式写上。
         round_robin)       echo "SHARD_GROUP_SIZE=0 PIPELINE=0 ROUND_ROBIN=1 SHARD_TOPK_RATIO=1.0 SHARD_INDEX_DIRS=${FULL_INDEX_DIR}" ;;
-        fixed)             echo "STATIC_ASSIGN=1" ;;
-        dynamic)           echo "STATIC_ASSIGN=0" ;;
         *) return 1 ;;
     esac
 }
@@ -188,7 +174,7 @@ size_row() {   # <名字> <字节> <该目录总字节>
 
 size_report() {   # <目录...>  字节数留在全局 SIZE_BYTES / SIZE_TOTAL
     local dir total_bytes suffix suffix_bytes accounted
-    du -sb . >/dev/null 2>&1 || die "需要 GNU du 的 -sb（apparent size），本机不支持"
+    du -sb /dev/null >/dev/null 2>&1 || die "需要 GNU du 的 -sb（apparent size），本机不支持"
     command -v numfmt >/dev/null || die "需要 numfmt（GNU coreutils）"
     SIZE_BYTES=(); SIZE_TOTAL=0
     for dir in "$@"; do
@@ -246,7 +232,7 @@ build_recall_ref() {   # <分片数>  [编译0|1]
         RECALL_REF_FILE="${RECALL_REF_FILE}" RECALL_REF_THREADS=0 \
         SHARD_GROUP_SIZE="${shards}" PIPELINE=0 ROUND_ROBIN=0 \
         WARMUP=1 BATCH_SIZE=1 "${BASE_SWITCHES[@]}" \
-        "${ROOT}/run.sh" --compile "${compile}" --convert-query 0 --convert-data 0 \
+        bash "${ROOT}/run.sh" --compile "${compile}" --convert-query 0 --convert-data 0 \
                          --build-index 0 --profile 0 --repeat 1
     rc=$?
     (( rc == 0 )) || die "构建召回缓存失败，rc=${rc}"
@@ -303,8 +289,7 @@ EOT
     fi
     CONVERT_QUERY="${CONVERT_QUERY:-1}"
     if [[ "${CONVERT_QUERY}" == "1" ]]; then
-        # 真实数据这两个文件在仓库根（run.sh 的默认），合成数据由 gen_synthetic_data_v3.py 写在
-        # DATA_ROOT 下、查询文件叫 QueryData.txt。哪边有就用哪边，并打出选中的路径。
+        # 查询输入可放在工程根或 DATA_ROOT；兼容 QueryData.txt 和 QueryData_10000.txt。
         pick() { local f; for f in "$@"; do [[ -f "${f}" ]] && { echo "${f}"; return 0; }; done; return 1; }
         TAG_MAP_FILE="${TAG_MAP_FILE:-$(pick "${ROOT}/tag_map.bin" "${DATA_ROOT}/tag_map.bin")}"
         QUERYDATA_FILE="${QUERYDATA_FILE:-$(pick "${ROOT}/QueryData_10000.txt" \
@@ -339,7 +324,7 @@ EOT
         WORK_DIR="${WORK_DIR}" INDEX_DIR="${INDEX_ROOT}" \
         RESULT_DIR="${RUNS_DIR}/exp_build_den${DENSITY_THRESHOLD}" \
         QUERY_OUT_DIR="${QUERY_OUT_DIR}" \
-        "${ROOT}/run.sh" --compile "${COMPILE}" --convert-query "${CONVERT_QUERY}" \
+        bash "${ROOT}/run.sh" --compile "${COMPILE}" --convert-query "${CONVERT_QUERY}" \
                          --convert-data 1 --build-index 1 --search 0
     rc=$?
     (( rc == 0 )) || die "构建索引失败，rc=${rc}"
@@ -389,7 +374,7 @@ if [[ "${SCENARIO}" == "compile" ]]; then
         DATASET_FILE="${DATASET_FILE}" \
         WORK_DIR="${WORK_DIR}" RESULT_DIR="${RUNS_DIR}/exp_compile_$(basename "${ROOT}")" \
         QUERY_OUT_DIR="${QUERY_OUT_DIR}" \
-        "${ROOT}/run.sh" --compile 1 --convert-query 0 --convert-data 0 \
+        bash "${ROOT}/run.sh" --compile 1 --convert-query 0 --convert-data 0 \
                          --build-index 0 --search 0
     rc=$?
     (( rc == 0 )) || die "编译失败，rc=${rc}"
@@ -448,8 +433,8 @@ fi
 
 # ---- 前置检查（先做完再开跑，错了立刻停，不会留下半套结果）----------------------
 case "${SCENARIO}" in
-    latency|load|index) ;;
-    *) die "不认识的场景：${SCENARIO}（latency / load / index / size / build / ref / compile）" ;;
+    latency) ;;
+    *) die "不认识的场景：${SCENARIO}（latency / size / build / ref / compile）" ;;
 esac
 [[ -x "${ROOT}/build/fr_search" ]] || die "缺少 ${ROOT}/build/fr_search，请先执行一次 --compile 1"
 [[ -d "${QUERY_OUT_DIR}" ]] || die "查询目录不存在：${QUERY_OUT_DIR}"
@@ -478,7 +463,7 @@ EOT
         [[ -d "${FULL_INDEX_DIR}" ]] || die "FULL_INDEX_DIR 不是目录：${FULL_INDEX_DIR}"
     fi
 fi
-# MODE 要先定下来，index_dirs_for 靠它判断份数；load / index 没有 MODE，故报错里有则显示。
+# MODE 要先定下来，index_dirs_for 靠它判断份数。
 _mode_note="${MODE:+MODE=${MODE} }"
 
 # 每一档卡数都查一遍：20 个点跑到第三个才炸太浪费
@@ -505,30 +490,6 @@ EOT
 )"
     fi
 done
-
-if [[ "${SCENARIO}" == "load" ]]; then
-    GROUP_COUNT=$((CARD_COUNT / CARDS_PER_GROUP))
-    # 组只有一个时 staticChunk 的递增步长就是 1，和工作窃取的序列完全一样
-    # （schedule_groups.cpp:282），STATIC_ASSIGN 是个空操作，A/B 必然得出零效应。
-    # 这里直接拦掉，不要跑出一个假的 neutral。
-    (( GROUP_COUNT >= 2 )) || die "$(cat <<EOT
-${CARD_COUNT} 张卡 / CARDS_PER_GROUP=${CARDS_PER_GROUP} 只有 1 个组，STATIC_ASSIGN 无从生效
-（组内没有分配可言）。两条出路：
-  八卡：DEVICE_IDS=0,1,2,3,4,5,6,7 CARDS_PER_GROUP=2 tools/exp.sh load
-  两卡：每张卡各持一份完整索引 ——
-        CARDS_PER_GROUP=1 INDEX_DIRS=<完整索引目录> tools/exp.sh load
-        （run.sh 会把这一个目录复制成每卡一份；CARDS_PER_GROUP=1 时 SHARD_TOPK_RATIO 回 1.0）
-EOT
-)"
-    [[ -x "${ROOT}/build/fr_npuload" ]] || die "缺少 ${ROOT}/build/fr_npuload，请先执行一次 --compile 1"
-    # 默认只压 0 号卡。一组里任一张卡慢，整组就慢（组内扇出要等齐），所以压一张就够；
-    # 而所有组都一样慢的话动态分配无处可调，A/B 就没有意义了。
-    NPU_LOAD_CARDS="${NPU_LOAD_CARDS:-0}"
-    for c in ${NPU_LOAD_CARDS//,/ }; do
-        [[ ",${DEVICE_IDS}," == *",${c},"* ]] \
-            || die "NPU_LOAD_CARDS 的 ${c} 不在 DEVICE_IDS 里，压的不是引擎在用的卡"
-    done
-fi
 
 # ---- 解析日志 ----------------------------------------------------------------
 # 末尾的汇总要从各次运行的输出里抓指标，而 stdout 归谁管由调用方决定（可能是终端，也可能是
@@ -557,14 +518,14 @@ one_run() {   # <tag> <第几个样本> [额外的 env 赋值...]
         QUERY_OUT_DIR="${QUERY_OUT_DIR}" NUM_QUERIES="${NUM_QUERIES}"
         RECALL_QUERIES="${RECALL_QUERIES}" WARMUP="${WARMUP}" BATCH_SIZE="${BATCH_SIZE}"
         MEM_REPORT="${MEM_REPORT}" NOTIFY="${notify_this}"
-        SLOW_CARDS= NPU_LOAD_CARDS="${LOAD_CARDS_THIS_ARM}"
+        SLOW_CARDS=
     )
     [[ -n "${RECALL_REF_FILE}" ]] \
         && environment+=(RECALL_REF_FILE="${RECALL_REF_FILE}" RECALL_REF_THREADS=0)
     environment+=("${BASE_SWITCHES[@]}" "$@")
     local -a command=()
     [[ -n "${TASKSET_CPUS}" ]] && command=(taskset -c "${TASKSET_CPUS}")   # 空数组在 set -u 下
-    command+=("${ROOT}/run.sh" --compile 0 --convert-query 0 --convert-data 0 --build-index 0
+    command+=(bash "${ROOT}/run.sh" --compile 0 --convert-query 0 --convert-data 0 --build-index 0
               --profile 0 --repeat "${REPEAT}")                            # 不能展开，所以并成一个
     # 逐条 tee -a，不把整段接到一个管道上：那样 rc 只存在于子 shell，带不回来，
     # 整个脚本就永远退出 0，外层（accept-*.sh、CI）无法判断成败。
@@ -589,24 +550,8 @@ one_run() {   # <tag> <第几个样本> [额外的 env 赋值...]
     (( rc == 0 )) || RUN_FAILED=1
 }
 
-# 回文：偶数轮正序、奇数轮逆序
-run_arms() {   # <tag 前缀（可空）> <配置名...>  只有 load 档用
-    local prefix="$1"; shift
-    local -a arms=("$@") order
-    local round i arm
-    for ((round = 0; round < ROUNDS; round++)); do
-        order=("${arms[@]}")
-        (( round % 2 == 1 )) && {
-            order=(); for ((i = ${#arms[@]} - 1; i >= 0; i--)); do order+=("${arms[i]}"); done; }
-        for arm in "${order[@]}"; do
-            one_run "${prefix:+${prefix}-}${arm}" "$((round + 1))" \
-                    $(arm_env "${arm}") ${SCENARIO_ENV:-}
-        done
-    done
-}
-
 # ---- 场景 --------------------------------------------------------------------
-LOAD_CARDS_THIS_ARM=""; SHOW_SHARD_COLUMNS=0; BASELINE_ARM=""
+
 case "${SCENARIO}" in
 latency)
     # 四条路径的区别不在「用几张卡」——多分片时四种都会在批内用满所有卡：
@@ -649,87 +594,17 @@ latency)
             one_run "$(printf 'c%d-bs%02d' "${CARD_COUNT}" "${batch}")" 1 $(arm_env "${MODE}")
         done
     done
-    BASELINE_ARM=""          # 没有对照配置，汇总只列绝对值
-    ;;
-load)
-    ARMS="${ARMS:-dynamic fixed}"
-    BATCH_SIZE="${BATCH_SIZE:-2}"; REPEAT="${REPEAT:-3}"
-    read -r -a arm_list <<< "${ARMS}"
-    RUN_TOTAL=$((${#arm_list[@]} * ROUNDS * 2))
-    # 负载 A/B 必须走分组路径，STATIC_ASSIGN 只在那里（和 ROUND_ROBIN）有意义；吞吐用流水。
-    SCENARIO_ENV="SHARD_GROUP_SIZE=${CARDS_PER_GROUP} PIPELINE=1 ROUND_ROBIN=0"
-    (( CARDS_PER_GROUP == 1 )) && SCENARIO_ENV+=" SHARD_TOPK_RATIO=1.0"
-    # fr_npuload 的扰动强度。比 run.sh 的默认激进得多：周期 50ms 而不是 1000ms，扰动的开合
-    # 落在查询的时间尺度上而不是几百条查询之后；6 个计算 + 4 个拷贝 worker、拷贝之间不留间隔。
-    # run.sh 从环境里读这几个，env 不带 -i，所以 export 后会继承下去。
-    NPU_LOAD_DUTY="${NPU_LOAD_DUTY:-0.5}"
-    NPU_LOAD_PERIOD_MS="${NPU_LOAD_PERIOD_MS:-50}"
-    NPU_LOAD_COMPUTE_WORKERS="${NPU_LOAD_COMPUTE_WORKERS:-6}"
-    NPU_LOAD_COPY_WORKERS="${NPU_LOAD_COPY_WORKERS:-4}"
-    NPU_LOAD_COPY_GAP_MS="${NPU_LOAD_COPY_GAP_MS:-0}"
-    export NPU_LOAD_DUTY NPU_LOAD_PERIOD_MS NPU_LOAD_COMPUTE_WORKERS \
-           NPU_LOAD_COPY_WORKERS NPU_LOAD_COPY_GAP_MS
-    printf '[负载对比] %s 卡，%s 组，每组 %s 卡；扰动设备：%s\n' \
-        "${CARD_COUNT}" "${GROUP_COUNT}" "${CARDS_PER_GROUP}" "${NPU_LOAD_CARDS}"
-    printf '  调度策略：%s；批大小：%s；每次重复：%s 轮；共 %s 次运行\n' \
-        "${ARMS}" "${BATCH_SIZE}" "${REPEAT}" "${RUN_TOTAL}"
-    printf '  扰动设置：占空比 %s，周期 %s ms，计算线程 %s，拷贝线程 %s，间隔 %s ms，缓冲区 %s MB\n' \
-        "${NPU_LOAD_DUTY}" "${NPU_LOAD_PERIOD_MS}" "${NPU_LOAD_COMPUTE_WORKERS}" \
-        "${NPU_LOAD_COPY_WORKERS}" "${NPU_LOAD_COPY_GAP_MS}" "${NPU_LOAD_COPY_BUFFER_MB:-256}"
-    for loaded in 0 1; do
-        LOAD_CARDS_THIS_ARM=""
-        [[ "${loaded}" == "1" ]] && LOAD_CARDS_THIS_ARM="${NPU_LOAD_CARDS}"
-        run_arms "$([[ "${loaded}" == "1" ]] && echo loaded || echo noload)" "${arm_list[@]}"
-    done
-    BASELINE_ARM=fixed
-    ;;
-index)
-    # 加载只在进程启动时发生一次，所以 --repeat 3 就是三次独立的加载样本。
-    PARALLEL_LOAD="${PARALLEL_LOAD:-1}"
-    BATCH_SIZE="${BATCH_SIZE:-1}"; REPEAT="${REPEAT:-3}"
-    # 这一档只量加载，检索一条都不用跑。加载发生在检索之前，时间不受影响。
-    # fr_search 必须起来才会加载索引，所以没法真的"零查询"，取 1 条（约 1.5ms）。
-    NUM_QUERIES="${NUM_QUERIES:-1}"
-    WARMUP="${WARMUP:-0}"
-    # 召回校验要全程关掉：指纹含 nq，查询条数一变就会 MISS 并覆盖那份共用的缓存；而且
-    # 即使只抽查几条，QuantizeCorpus 也是对整个语料做一遍（report.cpp:134），比省下的
-    # 检索还慢。RECALL_QUERIES=0 且不给缓存文件时 CheckRecall 直接返回（report.cpp:92）。
-    RECALL_REF_FILE=""
-    RECALL_QUERIES=0
-    RUN_TOTAL=1
-    SHOW_SHARD_COLUMNS=1
-    printf '[索引测试] 设备：%s；并行加载：%s；重复：%s 轮（只量加载，不跑检索与召回）\n' \
-        "${DEVICE_IDS}" "${PARALLEL_LOAD}" "${REPEAT}"
-    echo
-    echo "[索引大小]"
-    IFS=',' read -r -a index_dir_list <<< "${INDEX_DIRS}"
-    size_report "${index_dir_list[@]}"
-    # 验收判据：索引要装得进 910B4 单卡显存的 80%（32 GiB x 0.8 = 26214 MiB，
-    # 见 docs/run-density.md）。校内盒子是 910B3 64GB，但判据按目标机的 32GB 算。
-    HBM_BUDGET_MIB="${HBM_BUDGET_MIB:-26214}"
-    awk -v b="${SIZE_TOTAL}" -v budget="${HBM_BUDGET_MIB}" \
-        'BEGIN{mib = b / 1048576;
-               printf "  %.0f MiB / 预算 %d MiB（32 GiB x 0.8）  %s %.0f MiB（%+.1f%%）\n",
-                      mib, budget, (mib <= budget ? "余量" : "超出"),
-                      (mib <= budget ? budget - mib : mib - budget), 100 * (mib / budget - 1)}'
-    echo
-    # 调度方式不影响加载（加载发生在任何调度之前），固定成最简单的一种，少一个变量
-    one_run index 1 "SHARD_GROUP_SIZE=${CARDS_PER_GROUP}" PIPELINE=0 ROUND_ROBIN=0 \
-            "PARALLEL_LOAD=${PARALLEL_LOAD}"
-    BASELINE_ARM=""
     ;;
 esac
 
 # ---- 汇总 --------------------------------------------------------------------
 echo
 echo "[实验结果]"
-PARSE_LOG="${PARSE_LOG}" BASELINE_ARM="${BASELINE_ARM}" SHOW_SHARD_COLUMNS="${SHOW_SHARD_COLUMNS}" \
+PARSE_LOG="${PARSE_LOG}" \
 python3 - <<'PY'
 import os, re, statistics, collections
 
 log_path = os.environ["PARSE_LOG"]
-baseline_arm = os.environ.get("BASELINE_ARM", "")
-show_shard_columns = os.environ.get("SHOW_SHARD_COLUMNS", "0") == "1"
 
 samples = collections.defaultdict(lambda: collections.defaultdict(list))
 seen_tags = set()
@@ -740,9 +615,6 @@ for line in open(log_path, errors="replace"):
         tag = match.group(1); seen_tags.add(tag); continue
     if tag is None:
         continue
-    match = re.match(r"\[Load\] shard (\d+) on device \d+:.* in ([0-9.]+)s", line)
-    if match:
-        samples[tag]["shard" + match.group(1)].append(float(match.group(2))); continue
     match = re.match(r"\[Load\] \d+ shard\(s\).* in ([0-9.]+)s", line)
     if match:
         samples[tag]["load_sec"].append(float(match.group(1))); continue
@@ -767,10 +639,7 @@ if not samples:
     raise SystemExit("%d 种配置均已执行，但没有任何可解析的指标——run.sh 很可能失败了，查看解析日志里的 rc="
                      % len(seen_tags))
 
-shard_columns = sorted({k for t in samples for k in samples[t] if re.fullmatch(r"shard\d+", k)},
-                       key=lambda k: int(k[5:]))
-columns = (["load_sec"] + (shard_columns if show_shard_columns else [])
-           + ["avg", "p50", "p99", "qps", "recall"])
+columns = ["load_sec", "avg", "p50", "p99", "qps", "recall"]
 # 中文是双宽字符，按字符数补宽会错位，按显示宽度补
 def display_width(text):
     return sum(2 if ord(ch) > 0x2E7F else 1 for ch in text)
@@ -783,10 +652,8 @@ def pad_left(text, width):    # 左对齐（首列）
 
 # 表头用看得懂的词；avg/p50/p99/qps 是 run.sh 自己的叫法，保持一致
 header = {"load_sec": "加载s", "recall": "召回"}
-for c in shard_columns:
-    header[c] = "分片" + c[5:]
 column_format = {"qps": "%10.1f", "recall": "%10.2f"}
-for key in ["load_sec"] + shard_columns:
+for key in ["load_sec"]:
     column_format[key] = "%10.1f"
 
 def values(tag, key):
@@ -835,10 +702,6 @@ if len(samples) == 1:
             extra = "（%d 次 %s%s）" % (n, " / ".join("%.1f" % x for x in each),
                                        "" if sp != sp else "，波动 %.1f%%" % sp)
         line = "  索引加载 %s s%s" % (one("load_sec"), extra)
-        if show_shard_columns:
-            per = ["分片%s %s s" % (c[5:], one(c)) for c in shard_columns if one(c)]
-            if per:
-                line += "   " + "   ".join(per)
         print(line)
     raise SystemExit(0)
 
@@ -853,24 +716,6 @@ for prefix in sorted(by_prefix):
         print("  " + pad_left(arm, 21) + pad_right(str(n), 4) + "".join(
             (column_format.get(c, "%10.4f") % median(values(tag, c))) if values(tag, c)
             else "%10s" % "-" for c in columns))
-    baseline = dict(arms).get(baseline_arm)
-    if not baseline:
-        continue
-    for arm, tag in arms:
-        if tag == baseline:
-            continue
-        row = []
-        for c in columns:
-            base_value, arm_value = median(values(baseline, c)), median(values(tag, c))
-            row.append("%+9.2f%%" % (100 * (arm_value / base_value - 1))
-                       if (values(baseline, c) and values(tag, c) and base_value)
-                       else "%10s" % "-")
-        print("  " + pad_left("变化 " + arm, 21) + " " * 4 + "".join(row))
-    row = []
-    for c in columns:
-        spreads = [x for x in (spread_percent(t, c) for _, t in arms) if x == x]
-        row.append("%10s" % ("-" if not spreads else "%.2f%%" % max(spreads)))
-    print("  " + pad_left("同配置波动", 21) + " " * 4 + "".join(row))
 
 PY
 echo

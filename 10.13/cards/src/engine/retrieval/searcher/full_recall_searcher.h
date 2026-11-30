@@ -23,9 +23,7 @@ class FullRecallSearcher {
         m_executor = CreateExecutor();
     }
 
-    ~FullRecallSearcher() {
-        m_docIdMapping = nullptr;
-    }
+    ~FullRecallSearcher() = default;
 
     void AddQuery(QueryNode* queryTrees, const std::vector<float>& queryVectors, uint32_t topK);
 
@@ -34,17 +32,10 @@ class FullRecallSearcher {
 
     // BatchSearch split into a device stage and a pure-CPU host stage, so a caller can overlap
     // batch N's Extract with batch N+1's Device. deviceResults must be passed unchanged between them.
-    bool BatchSearchDevice(const std::string& vectorFieldName, bool isMultiShard,
+    bool BatchSearchDevice(const std::string& vectorFieldName,
                            std::vector<AggrDeviceResult>& deviceResults);
     bool BatchSearchExtract(std::vector<AggrDeviceResult>& deviceResults,
                             std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults, bool isMultiShard);
-
-    // the following combination is used for the vector-scoring-only path
-    bool OneFilter(GmBlock& filterResultChunk);
-    bool BatchScore(const std::string& vectorFieldName, GmBlock& resultChunk);
-
-    bool OneAggregator(GmBlock& resultChunk, GmBlock& filterResultChunk, uint32_t resultInDeviceOffset,
-                       bool isMultiShard, std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults);
 
    private:
     bool RunAggregation(uint8_t* filterResultInDevice, uint8_t* resultInDevice,

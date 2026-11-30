@@ -14,7 +14,7 @@ const static uint32_t DOC_NUMBER_LENGTH = 48;  // one slot per aggregator core; 
 const uint32_t DOC_NUMBER_BYTE_SIZE = DOC_NUMBER_LENGTH * 4;
 const uint32_t EFFECTIVE_COUNT = 64;
 const uint32_t COPY_DATA_ROUNDING = 8;
-// NOTE: must match the aggregator block size; for multi-core it must align with MAX_BLOCK_SIZE in result_aggregator.cpp
+// Must match the host aggregator block size.
 const uint32_t MAX_BLOCK_SIZE_AGGREGATOR = 5888;
 const uint32_t MAX_BLOCK_SIZE = 3840;
 const uint32_t SAMPLE_SORT_MIN_LENGTH = 2;
@@ -32,8 +32,7 @@ class KernelTOPK {
                                 GM_ADDR docNumberInDevice, uint32_t loopCount, uint32_t blockDimAggregator,
                                 uint32_t blockNumberShardAggregator, uint32_t topK, uint32_t topKEarlyQuit,
                                 uint32_t docNumberStride) {
-        // docNumberStride: 1 is the dense array the host uploads; RESULT_MESSAGE_SIZE_IN_DEVICE
-        // (16) reads the Aggregator's own count block in place (NPUR_TOPK_COUNTS_IN_PLACE).
+        // Count stride: 1 for packed uploads, 16 for in-place aggregator counts.
         docNumberGlobal.SetGlobalBuffer((__gm__ uint32_t*)docNumberInDevice, DOC_NUMBER_BYTE_SIZE * docNumberStride);
         uint32_t realDocNum = 0;
         for (uint32_t i = 0; i < blockDimAggregator; i++) {
@@ -79,8 +78,7 @@ class KernelTOPK {
 
     __aicore__ inline void Process() {
         if (m_realDocNum == 0) {
-            // Under NPUR_FUSE_AGG_TOPK a query that matched nothing reaches this kernel. Report
-            // empty: at m_blockNumber 0 the loop runs anyway and GetPivot reads a zero-length global.
+            // Fused queries can be empty; do not read a pivot from an empty buffer.
             effectiveCountGlobal.SetValue(0, 0u);
             effectiveCountGlobal.SetValue(1, 0u);
             effectiveCountGlobal.SetValue(2, 0u);
@@ -107,12 +105,6 @@ class KernelTOPK {
             uint32_t srcGreaterSumAll = 0;
             srcSmallerSumAll = 0;
             uint32_t loopCountSubtractOne = blockNumber - 1;
-            DEBUG_LOG(
-                "TOPK Process isUseDocVectorScore: %d，leftK: %d ,srcResultGlobalIndex=%d, lookCountReal: "
-                "%d,pivot: %f \n",
-                isUseDocVectorScore, leftK, srcResultGlobalIndex, lookCountReal, pivot);
-            DEBUG_LOG("TOPK Process blockNumber: %d, blockLength: %d,lastBlockLength: %d,targetDocNum : %d \n",
-                      blockNumber, blockLength, lastBlockLength, targetDocNum);
             uint32_t realShardCount = 1;
             if (lookCountReal == 1) {
                 realShardCount = m_blockDimAggregator;
@@ -137,47 +129,35 @@ class KernelTOPK {
                             isUseDocVectorScore, srcResultGlobalIndex);
                     srcGreaterSumAll += countGreaterSumLoop;
                     srcSmallerSumAll += countSmallerSumLoop;
-                    DEBUG_LOG(
-                        "TOPK Process countGreaterSumLoop:%d, srcGreaterSumAll:%d, "
-                        "countSmallerSumLoop:%d, srcSmallerSumAll:%d \n",
-                        countGreaterSumLoop, srcGreaterSumAll, countSmallerSumLoop, srcSmallerSumAll);
                 }
             }
-            DEBUG_LOG("TOPK Process srcGreaterSumAll:%d, srcSmallerSumAll: %d \n", srcGreaterSumAll, srcSmallerSumAll);
+            // Fence MTE3 writes before the next partition reads GM.
+            AscendC::PipeBarrier<PIPE_ALL>();
             if (srcGreaterSumAll == leftK) {
-                DEBUG_LOG("TOPK Process srcGreaterSumAll==leftK \n");
                 srcResultGlobalIndex += srcGreaterSumAll;
                 srcSmallerSumAll = 0;
                 break;
             } else if (srcGreaterSumAll < leftK) {
-                DEBUG_LOG("TOPK Process srcGreaterSumAll<leftK \n");
                 srcResultGlobalIndex += srcGreaterSumAll;
                 if (lookCountReal == loopCount) {
-                    // fixed iteration count: on the last iteration, copy all remaining data into the result set
-                    DEBUG_LOG("TOPK Process lookCountReal == LOOK_TIMES （srcGreaterSumAll < leftK）\n");
                     break;
                 }
                 targetDocNum = srcSmallerSumAll;
                 leftK = leftK - srcGreaterSumAll;
                 isUseDocVectorScore = false;
             } else {
-                DEBUG_LOG("TOPK Process srcGreaterSumAll>leftK srcResultGlobalIndex: %d \n", srcResultGlobalIndex);
                 targetDocNum = srcGreaterSumAll;
                 srcSmallerSumAll = 0;
                 if (srcResultGlobalIndex + srcGreaterSumAll <= m_topKEarlyQuit) {
-                    DEBUG_LOG("TOPK Process srcResultGlobalIndex + srcGreaterSumAll < m_topKEarlyQuit , break \n");
                     srcResultGlobalIndex += srcGreaterSumAll;
                     break;
                 }
                 if (lookCountReal == loopCount) {
-                    // fixed iteration count: on the last iteration, copy all remaining data into the result set
-                    DEBUG_LOG("TOPK Process lookCountReal == LOOK_TIMES （srcGreaterSumAll > leftK）\n");
                     srcResultGlobalIndex += srcGreaterSumAll;
                     break;
                 }
                 isUseDocVectorScore = true;
             }
-            DEBUG_LOG("TOPK Process srcResultGlobalIndex: %d\n", srcResultGlobalIndex);
             blockNumber = (targetDocNum + blockLength - 1) / blockLength;
             lastBlockLength = targetDocNum - blockLength * (blockNumber - 1);
         }
@@ -196,7 +176,6 @@ class KernelTOPK {
             } else {
                 lastRandomLocation++;
             }
-            DEBUG_LOG("TOPK GetPivot random lastRandomLocation: %d\n", lastRandomLocation);
             return isUseDocVectorScore ? docVectorScoreGlobal.GetValue(srcResultGlobalIndex + lastRandomLocation)
                                        : docVectorScoreNextGlobal.GetValue(lastRandomLocation);
         } else {
@@ -216,7 +195,6 @@ class KernelTOPK {
             }
             sort(numsSample, numsSampleSize);
             uint32_t location = numsSampleSize * leftK / targetDocNum;
-            DEBUG_LOG("TOPK GetPivot sample location: %d\n", location);
             if (location == 0) {
                 return numsSample[0];
             } else {
@@ -230,27 +208,29 @@ class KernelTOPK {
 
     __aicore__ inline void CopyIn(uint32_t progress, uint32_t blockLength, uint32_t realDataLength,
                                   bool isUseDocVectorScore, uint32_t srcResultGlobalIndex) {
-        DEBUG_LOG("TOPK CopyIn progress: %d ,srcResultGlobalIndex: %d \n", progress, srcResultGlobalIndex);
         AscendC::LocalTensor<float> docScoreLocal = InQueueDocScore.AllocTensor<float>();
         AscendC::LocalTensor<uint32_t> docLocationLocal = InQueueDocLocation.AllocTensor<uint32_t>();
+        const uint32_t validLength = realDataLength;
         uint32_t offset = realDataLength % COPY_DATA_ROUNDING;
         if (offset != 0) {
             realDataLength = realDataLength + (COPY_DATA_ROUNDING - offset);
         }
-        // CompareScalar walks the block length rounded up to 64 and GatherMask in groups of 8, so
-        // both read past what DataCopy filled -- UNINITIALIZED local memory, and a stale value
-        // above the pivot gets selected with a garbage location. Pin the tail to -FLT_MAX.
+        // Mask padding so vector operations cannot select uninitialized tail elements.
         if (realDataLength < MAX_BLOCK_SIZE) {
             AscendC::Duplicate(docScoreLocal[realDataLength], -FLT_MAX, MAX_BLOCK_SIZE - realDataLength);
         }
+        // Compacted prefixes require unaligned, exact-length GM reads.
+        const AscendC::DataCopyExtParams copy{1, static_cast<uint32_t>(validLength * sizeof(float)), 0, 0, 0};
+        const AscendC::DataCopyPadExtParams<float> scorePad{false, 0, 0, 0};
+        const AscendC::DataCopyPadExtParams<uint32_t> locationPad{false, 0, 0, 0};
         if (isUseDocVectorScore) {
             uint32_t srcIndexStart = srcResultGlobalIndex + progress * blockLength;
-            AscendC::DataCopy(docScoreLocal, docVectorScoreGlobal[srcIndexStart], realDataLength);
-            AscendC::DataCopy(docLocationLocal, docLocationGlobal[srcIndexStart], realDataLength);
+            AscendC::DataCopyPad(docScoreLocal, docVectorScoreGlobal[srcIndexStart], copy, scorePad);
+            AscendC::DataCopyPad(docLocationLocal, docLocationGlobal[srcIndexStart], copy, locationPad);
         } else {
             uint32_t srcIndexStart = progress * blockLength;
-            AscendC::DataCopy(docScoreLocal, docVectorScoreNextGlobal[srcIndexStart], realDataLength);
-            AscendC::DataCopy(docLocationLocal, docLocationNextGlobal[srcIndexStart], realDataLength);
+            AscendC::DataCopyPad(docScoreLocal, docVectorScoreNextGlobal[srcIndexStart], copy, scorePad);
+            AscendC::DataCopyPad(docLocationLocal, docLocationNextGlobal[srcIndexStart], copy, locationPad);
         }
         InQueueDocScore.EnQue(docScoreLocal);
         InQueueDocLocation.EnQue(docLocationLocal);
@@ -258,18 +238,14 @@ class KernelTOPK {
     __aicore__ inline void Compute(uint32_t progress, float pivot, uint32_t& countGreaterSumLoop,
                                    uint32_t& countSmallerSumLoop, uint32_t realDataLength, uint32_t srcGreaterSumAll,
                                    uint32_t leftK) {
-        DEBUG_LOG("TOPK  Compute progress: %d \n", progress);
         AscendC::LocalTensor<float> greaterOutLocal = outQueueDocVectorScore.AllocTensor<float>();
         AscendC::LocalTensor<uint32_t> greaterLocationOutLocal = outQueueDocLocation.AllocTensor<uint32_t>();
         AscendC::LocalTensor<float> greaterInLocal = InQueueDocScore.DeQue<float>();
         AscendC::LocalTensor<uint32_t> greaterLocationInLocal = InQueueDocLocation.DeQue<uint32_t>();
-        DEBUG_DUMP_TENSOR(greaterInLocal, 3200, DUMP_DEFAULT_LENGTH);  // 3200 is the log dump marker
-        DEBUG_DUMP_TENSOR(greaterInLocal, 3201, DUMP_DEFAULT_LENGTH);  // 3201 is the log dump marker
 
         AscendC::LocalTensor<uint8_t> maskLocal = maskQueue.AllocTensor<uint8_t>();
 
-        // CopyIn rounds the length up to 8, so up to 7 STALE elements sit at [realDataLength,
-        // ceil8) -- the pin above starts at ceil8, leaving that hole open. Cover it, fenced.
+        // Also mask the gap between the valid length and its 8-element alignment.
         const uint32_t tailHole = realDataLength % COPY_DATA_ROUNDING;
         if (tailHole != 0) {
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -298,8 +274,6 @@ class KernelTOPK {
                             {1, 1, GATHER_MASK_PARAMETER, GATHER_MASK_PARAMETER}, countGreaterLocationSum);
 
         countGreaterSumLoop = (uint32_t)countGreaterSum;
-        DEBUG_LOG("TOPK Compute progress:%d, countGreaterSum:%d ,countGreaterLocationSum:%d\n", progress,
-                  countGreaterSum, countGreaterLocationSum);
         if (countGreaterSumLoop > 0) {
             outQueueDocVectorScore.EnQue<float>(greaterOutLocal);
             outQueueDocLocation.EnQue<uint32_t>(greaterLocationOutLocal);
@@ -314,7 +288,9 @@ class KernelTOPK {
 
             AscendC::LocalTensor<uint16_t> gatherMaskLocalTemp = maskLocal.ReinterpretCast<uint16_t>();
             AscendC::LocalTensor<uint16_t> maskSmallerLocal = maskSmallerQueue.AllocTensor<uint16_t>();
-            AscendC::Not(maskSmallerLocal, gatherMaskLocalTemp, (int32_t)compareDataLength);
+            // One mask bit per score: Not counts uint16_t elements, so divide by 16.
+            const uint32_t maskElements = compareDataLength / (sizeof(uint16_t) * 8);
+            AscendC::Not(maskSmallerLocal, gatherMaskLocalTemp, static_cast<int32_t>(maskElements));
             AscendC::LocalTensor<uint32_t> gatherMaskSmallerLocal = maskSmallerLocal.ReinterpretCast<uint32_t>();
 
             uint64_t countSmallerSum = 0;
@@ -327,8 +303,6 @@ class KernelTOPK {
 
             countSmallerSumLoop = (uint32_t)countSmallerSum;
 
-            DEBUG_LOG("TOPK Compute progress:%d, countSmallerSum:%d, countSmallerLocationSum:%d \n", progress,
-                      countSmallerSum, countSmallerLocationSum);
             if (countSmallerSumLoop > 0) {
                 outQueueDocVectorScoreNext.EnQue<float>(smallerOutLocal);
                 outQueueDocLocationNext.EnQue<uint32_t>(smallerLocationOutLocal);
@@ -346,20 +320,11 @@ class KernelTOPK {
     __aicore__ inline void CopyOut(uint32_t progress, uint32_t countGreaterSumLoop, uint32_t srcGreaterSumAll,
                                    uint32_t countSmallerSumLoop, uint32_t srcSmallerSumAll, bool isUseDocVectorScore,
                                    uint32_t srcResultGlobalIndex) {
-        DEBUG_LOG(
-            "TOPK CopyOut progress:%d, countGreaterSumLoop:%d ,srcGreaterSumAll:%d, countSmallerSumLoop:%d, "
-            "srcSmallerSumAll :%d ,isUseDocVectorScore :%d,srcResultGlobalIndex:%d \n",
-            progress, countGreaterSumLoop, srcGreaterSumAll, countSmallerSumLoop, srcSmallerSumAll, isUseDocVectorScore,
-            srcResultGlobalIndex);
         if (countGreaterSumLoop > 0) {
             AscendC::LocalTensor<float> greaterOutLocal = outQueueDocVectorScore.DeQue<float>();
             AscendC::LocalTensor<uint32_t> greaterLocationOutLocal = outQueueDocLocation.DeQue<uint32_t>();
-            DEBUG_DUMP_TENSOR(greaterOutLocal, 3301, DUMP_DEFAULT_LENGTH);          // 3301 is the log dump marker
-            DEBUG_DUMP_TENSOR(greaterLocationOutLocal, 3302, DUMP_DEFAULT_LENGTH);  // 3302 is the log dump marker
             uint32_t index = srcResultGlobalIndex + srcGreaterSumAll;
-            // Exact-length writes: a rounded-up overhang of block i overlaps block i+1's write
-            // with no ordering between them. Same defect and fix as KernelAggregator::CopyOut.
-            DEBUG_LOG("TOPK CopyOut countGreaterSumLoop:%d \n", countGreaterSumLoop);
+            // Exact lengths prevent neighboring compacted writes from overlapping.
             AscendC::DataCopyExtParams gsCopy{1, static_cast<uint32_t>(countGreaterSumLoop * sizeof(float)), 0, 0, 0};
             AscendC::DataCopyPad(docVectorScoreGlobal[index], greaterOutLocal, gsCopy);
             AscendC::DataCopyExtParams glCopy{1, static_cast<uint32_t>(countGreaterSumLoop * sizeof(uint32_t)), 0, 0,
@@ -371,15 +336,11 @@ class KernelTOPK {
         if (countSmallerSumLoop > 0) {
             AscendC::LocalTensor<float> smallerOutLocal = outQueueDocVectorScoreNext.DeQue<float>();
             AscendC::LocalTensor<uint32_t> smallerLocationOutLocal = outQueueDocLocationNext.DeQue<uint32_t>();
-            // Same overlap on the smaller partition's packed writes.
-            DEBUG_LOG("TOPK CopyOut countSmallerSumLoop:%d \n", countSmallerSumLoop);
             AscendC::DataCopyExtParams ssCopy{1, static_cast<uint32_t>(countSmallerSumLoop * sizeof(float)), 0, 0, 0};
             AscendC::DataCopyPad(docVectorScoreNextGlobal[srcSmallerSumAll], smallerOutLocal, ssCopy);
             AscendC::DataCopyExtParams slCopy{1, static_cast<uint32_t>(countSmallerSumLoop * sizeof(uint32_t)), 0, 0,
                                               0};
             AscendC::DataCopyPad(docLocationNextGlobal[srcSmallerSumAll], smallerLocationOutLocal, slCopy);
-            DEBUG_DUMP_TENSOR(smallerOutLocal, 3303, DUMP_DEFAULT_LENGTH);          // 3303 is the log dump marker
-            DEBUG_DUMP_TENSOR(smallerLocationOutLocal, 3304, DUMP_DEFAULT_LENGTH);  // 3304 is the log dump marker
             outQueueDocVectorScoreNext.FreeTensor<float>(smallerOutLocal);
             outQueueDocLocationNext.FreeTensor<uint32_t>(smallerLocationOutLocal);
         }
@@ -397,9 +358,7 @@ class KernelTOPK {
 
     AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQueueDocVectorScoreNext;
     AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQueueDocLocationNext;
-    // holds the scores smaller than the pivot
     AscendC::GlobalTensor<float> docVectorScoreNextGlobal;
-    // holds the indices of the scores smaller than the pivot
     AscendC::GlobalTensor<uint32_t> docLocationNextGlobal;
 
     uint32_t m_docNumberShard[DOC_NUMBER_LENGTH] = {0};

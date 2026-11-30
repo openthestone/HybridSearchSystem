@@ -3,16 +3,10 @@
 
 namespace NpuRetrieval {
 // docid types
-const std::string GDOCID_TYPE = "0";
 const std::string SDOCID_TYPE = "1";
 using GlobalDocID = uint64_t;
 // posting (inverted list) types
 const std::string MATRIX_TYPE = "0";
-const std::string BITMAP_TYPE = "1";
-// builder input field names
-const std::string SECTION_FIELD = "section.";
-const std::string ATTACHMENT_FIELD = "attachment.";
-const std::string DOT = ".";
 // builder output (index) names
 const std::string POISSONENGINE = "poissonengine";
 const std::string UNDERLINE = "_";

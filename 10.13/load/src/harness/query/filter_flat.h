@@ -123,11 +123,5 @@ inline bool EvalFlatFilter(const FlatFilter& f, const uint64_t* bm) {
     return true;
 }
 
-inline size_t FlatFilterTests(const FlatFilter& f) {
-    size_t n = f.tests.size();
-    for (const FlatFilter& k : f.kids)
-        n += FlatFilterTests(k);
-    return n;
-}
 
 }  // namespace npur_harness

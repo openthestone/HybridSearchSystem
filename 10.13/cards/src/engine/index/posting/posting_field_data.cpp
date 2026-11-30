@@ -47,7 +47,6 @@ bool PostingFieldData::AddSegment(std::ifstream& inputStream, uint32_t segmentId
     }
     m_dictUs +=
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - dictT0).count();
-    m_tokenTotal += tokenNum;
     auto bulkT0 = std::chrono::steady_clock::now();
     if (!ReadPostings(inputStream, postingDataLength)) {
         LOG_ERROR("tokenOffset invalid");

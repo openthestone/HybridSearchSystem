@@ -43,10 +43,6 @@ class KernelAggregator {
             docLocationInDeviceConst = docLocationInDeviceConst + docNumberOffset * FOUR_BYTE_LENGTH;
             docLocationInDeviceResult = docLocationInDeviceResult + docNumberOffset * FOUR_BYTE_LENGTH;
             filterResults = filterResults + docNumberOffset / MASK_GLOBAL_BIT_COUNT * sizeof(uint16_t);
-            DEBUG_LOG(
-                "Aggregator__i = blockIdx%d, blockNumber:%d\n, docNumber:%d\n,lastBlockLength:%d\n,"
-                " docNumberOffset:%d\n",
-                blockIdx, blockNumber, docNumber, lastBlockLength, docNumberOffset);
         }
         m_blockIdx = blockIdx;
         m_blockNumber = blockNumber;
@@ -64,40 +60,29 @@ class KernelAggregator {
         effectiveCountGlobal.SetGlobalBuffer((__gm__ uint32_t*)effectiveCountDevice, EFFECTIVE_COUNT);
         maskGlobal.SetGlobalBuffer((__gm__ uint16_t*)filterResults,
                                    (docNumber + MASK_GLOBAL_BIT_COUNT - 1) / MASK_GLOBAL_BIT_COUNT);
-        m_pipe = pipe;
         uint32_t bufferSize = (m_blockLength + BUFFER_SIZE_CALCULATE - 1) / BUFFER_SIZE_CALCULATE *
                               BUFFER_SIZE_CALCULATE * FOUR_BYTE_LENGTH;
-        DEBUG_LOG("Aggregator queBind bytesize:%d \n", bufferSize);
-        m_pipe->InitBuffer(inQueueDocVectorScore, BUFFER_NUM, bufferSize);
-        m_pipe->InitBuffer(outQueueDocVectorScore, BUFFER_NUM, bufferSize);
-        m_pipe->InitBuffer(inQueueDocLocationConst, BUFFER_NUM, bufferSize);
-        m_pipe->InitBuffer(outQueueDocLocationResult, BUFFER_NUM, bufferSize);
-        m_pipe->InitBuffer(inQueueMask, BUFFER_NUM, bufferSize / MASK_GLOBAL_BIT_COUNT);
+        pipe->InitBuffer(inQueueDocVectorScore, BUFFER_NUM, bufferSize);
+        pipe->InitBuffer(outQueueDocVectorScore, BUFFER_NUM, bufferSize);
+        pipe->InitBuffer(inQueueDocLocationConst, BUFFER_NUM, bufferSize);
+        pipe->InitBuffer(outQueueDocLocationResult, BUFFER_NUM, bufferSize);
+        pipe->InitBuffer(inQueueMask, BUFFER_NUM, bufferSize / MASK_GLOBAL_BIT_COUNT);
     }
 
     __aicore__ inline void Process() {
-        if (!m_needWorking) {
-            effectiveCountGlobal.SetValue(0, 0);
-            return;
-        }
         uint32_t effectiveCountAll = 0;
         for (uint32_t i = 0; i < m_blockNumber; i++) {
             uint32_t realDataLength;
             CopyIn(i, realDataLength);
-            uint32_t effectiveCount = Compute(i, realDataLength);
-            CopyOut(i, effectiveCount, effectiveCountAll);
+            uint32_t effectiveCount = Compute(realDataLength);
+            CopyOut(effectiveCount, effectiveCountAll);
             effectiveCountAll += effectiveCount;
-            if (effectiveCount > 0) {
-                DEBUG_LOG("Aggregator__i:%d,effectiveCount: %d, effectiveCountAll: %d  \n", i, effectiveCount,
-                          effectiveCountAll);
-            }
         }
         effectiveCountGlobal.SetValue(m_blockIdx * EFFECTIVE_OFFSET, effectiveCountAll);
     }
 
    private:
     __aicore__ inline void CopyIn(int32_t progress, uint32_t& realDataLength) {
-        DEBUG_LOG("Aggregator______CopyIn, progress=%d \n", progress);
         AscendC::LocalTensor<float> srcLocal = inQueueDocVectorScore.AllocTensor<float>();
         AscendC::LocalTensor<uint32_t> docLocationConstLocal = inQueueDocLocationConst.AllocTensor<uint32_t>();
         AscendC::LocalTensor<uint16_t> srcMaskLocal = inQueueMask.AllocTensor<uint16_t>();
@@ -119,22 +104,16 @@ class KernelAggregator {
         } else {
             realDataLength = m_blockLength;
         }
-        DEBUG_LOG("Aggregator______CopyIn, copyDataLength=%d, copyMaskDataLength=%d \n", copyDataLength,
-                  copyMaskDataLength);
         uint32_t index = progress * m_blockLength;
         AscendC::DataCopy(srcLocal, docVectorScoreGlobal[index], copyDataLength);
         AscendC::DataCopy(docLocationConstLocal, docLocationConstGlobal[index], copyDataLength);
-        DEBUG_DUMP_TENSOR(srcLocal, 2000, DUMP_DEFAULT_LENGTH);               // 2000 is the log dump marker
-        DEBUG_DUMP_TENSOR(docLocationConstLocal, 2001, DUMP_DEFAULT_LENGTH);  // 2001 is the log dump marker
         AscendC::DataCopy(srcMaskLocal, maskGlobal[index / MASK_GLOBAL_BIT_COUNT], copyMaskDataLength);
-        DEBUG_DUMP_TENSOR(srcMaskLocal, 2002, DUMP_DEFAULT_LENGTH);  // 2002 is the log dump marker
         inQueueDocVectorScore.EnQue<float>(srcLocal);
         inQueueDocLocationConst.EnQue<uint32_t>(docLocationConstLocal);
         inQueueMask.EnQue<uint16_t>(srcMaskLocal);
     }
 
-    __aicore__ inline uint32_t Compute(uint32_t progress, uint32_t realDataLength) {
-        DEBUG_LOG("Aggregator______Compute: %d \n", progress);
+    __aicore__ inline uint32_t Compute(uint32_t realDataLength) {
         AscendC::LocalTensor<float> srcLocal = inQueueDocVectorScore.DeQue<float>();
         AscendC::LocalTensor<float> dstLocal = outQueueDocVectorScore.AllocTensor<float>();
 
@@ -162,7 +141,7 @@ class KernelAggregator {
         return (uint32_t)effectiveCount;
     }
 
-    __aicore__ inline void CopyOut(uint32_t progress, uint32_t effectiveCount, uint32_t effectiveCountIndex) {
+    __aicore__ inline void CopyOut(uint32_t effectiveCount, uint32_t effectiveCountIndex) {
         if (effectiveCount == 0) {
             return;
         }
@@ -182,7 +161,6 @@ class KernelAggregator {
     }
 
    private:
-    AscendC::TPipe* m_pipe;
     AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQueueDocVectorScore;
     AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQueueDocVectorScore;
     AscendC::GlobalTensor<float> docVectorScoreGlobal;
@@ -202,5 +180,4 @@ class KernelAggregator {
     uint32_t m_blockLengthMask = 0;
     uint32_t m_lastBlockLength = 0;
     uint32_t m_blockIdx = 0;
-    bool m_needWorking = true;
 };

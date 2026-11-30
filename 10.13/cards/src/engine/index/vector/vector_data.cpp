@@ -9,10 +9,7 @@
 namespace NpuRetrieval {
 bool VectorData::ResolveFieldDir(const std::string& fieldName, std::string& realInputDir) {
     std::string fieldDir = m_dataDir + "/" + fieldName;
-    if (!GetRealFilePath(fieldDir, realInputDir)) {
-        LOG_ERROR("GetRealFilePath of fieldDir failed. file path:" << fieldDir);
-        return false;
-    }
+    GetRealFilePath(fieldDir, realInputDir);
     std::error_code ec;
     if (!std::filesystem::exists(realInputDir, ec) || !std::filesystem::is_directory(realInputDir, ec)) {
         LOG_ERROR("fieldDir path not exists or is not a directory. file path:" << realInputDir);
@@ -41,7 +38,6 @@ bool VectorData::AddFieldData(const std::string& fieldName) {
     }
     auto fieldData = std::make_unique<VectorFieldData>();
     // AddSegment grows one host buffer per segment; FinishAdd is the one big H2D.
-    auto readT0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < m_segmentNum; i++) {
         std::string filePath;
         if (!ResolveSegmentPath(fieldDir, fieldName, i, filePath)) {
@@ -59,8 +55,6 @@ bool VectorData::AddFieldData(const std::string& fieldName) {
             return false;
         }
     }
-    const long long readMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readT0).count();
     auto upT0 = std::chrono::steady_clock::now();
     if (!fieldData->FinishAdd()) {
         LOG_ERROR("vector finish add failed, fieldName:" << fieldName);
@@ -68,7 +62,6 @@ bool VectorData::AddFieldData(const std::string& fieldName) {
     }
     const long long uploadMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - upT0).count();
-    m_loadReadMs += readMs;
     m_loadH2dMs += uploadMs;
     m_fields[fieldName] = std::move(fieldData);
     LOG_INFO("vector data end to add field :" << fieldName);

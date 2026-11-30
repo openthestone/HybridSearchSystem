@@ -30,8 +30,6 @@ class KernelVectorMmadOp {
         } else {
             m_matrixN = blockLength;
         }
-        DEBUG_LOG("[INFO] blockIdx[%d], queryMatrix=0x%x,  docMatrix=0x%x, resultMatrix=0x%x\n", blockIdx,
-                  (uint64_t)queryMatrix, (uint64_t)docMatrix, (uint64_t)resultMatrix);
         m_docNum = mtrN;
         m_matrixM = mtrM;
         m_matrixMOut = (mtrMOut == 0 || mtrMOut > mtrM) ? mtrM : mtrMOut;
@@ -42,50 +40,37 @@ class KernelVectorMmadOp {
         if (m_b2N > m_nZnSegLen) {
             m_b2N = m_nZnSegLen;
         }
-        DEBUG_LOG("[INFO] m_docNum=%d, m_matrixM=%d, m_matrixK=%d, m_nZnSegLen=%d, m_b1N=%d, m_b2N=%d\n", m_docNum,
-                  m_matrixM, m_matrixK, m_nZnSegLen, m_b1N, m_b2N);
 
-        m_aSize = m_matrixM * m_matrixK;
+        const uint32_t aSize = m_matrixM * m_matrixK;
         m_bSize = m_matrixK * m_matrixN;
         m_b1Size = m_matrixK * m_b1N;
         m_b2Size = m_matrixK * m_b2N;
-        m_cSize = m_matrixM * m_matrixN;
+        const uint32_t cSize = m_matrixM * m_matrixN;
         m_mUnitNum = m_matrixM / m_mmadUnit;
         m_kUnitNum = m_matrixK / m_mmadUnit;
-        DEBUG_LOG("[INFO] m_aSize=%d, m_bSize=%d, m_b1Size=%d, m_b2Size=%d, m_cSize=%d, m_mUnitNum=%d, m_kUnitNum=%d\n",
-                  m_aSize, m_bSize, m_b1Size, m_b2Size, m_cSize, m_mUnitNum, m_kUnitNum);
 
         m_nB1BlockNum = (m_matrixN - 1) / m_b1N + 1;  // number of doc L2->L1 copy blocks
         m_nB2BlockNum = m_b1N / m_b2N;                // L1->L0B copy blocks per one L2->L1 copy
         m_nUnitPerB1Block = m_b1N / m_mmadUnit;
         m_nUnitPerB2Block = m_b2N / m_mmadUnit;
 
-        m_c1Size = m_b2N * m_matrixM;
-        m_c2Size = m_b1N * m_matrixM;
+        const uint32_t c1Size = m_b2N * m_matrixM;
         m_unitSize = m_mmadUnit * m_mmadUnit;
-        DEBUG_LOG(
-            "[INFO] m_nB1BlockNum=%d, m_nB2BlockNum=%d, m_nUnitPerB1Block=%d, m_nUnitPerB2Block=%d, m_c1Size=%d, "
-            "m_c2Size=%d, m_unitSize=%d\n",
-            m_nB1BlockNum, m_nB2BlockNum, m_nUnitPerB1Block, m_nUnitPerB2Block, m_c1Size, m_c2Size, m_unitSize);
 
-        m_aGM.SetGlobalBuffer((__gm__ half*)queryMatrix, m_aSize * sizeof(half));
+        m_aGM.SetGlobalBuffer((__gm__ half*)queryMatrix, aSize * sizeof(half));
         m_bGM.SetGlobalBuffer((__gm__ half*)docMatrix + m_matrixK * blockLength * blockIdx, m_bSize * sizeof(half));
-        m_cGM.SetGlobalBuffer((__gm__ float*)resultMatrix + blockLength * blockIdx, m_cSize * sizeof(float));
+        m_cGM.SetGlobalBuffer((__gm__ float*)resultMatrix + blockLength * blockIdx, cSize * sizeof(float));
 
-        m_pipe = pipeIn;
-        m_pipe->InitBuffer(m_inQueueA1, 1, m_aSize * sizeof(half));            // L2->L1
-        m_pipe->InitBuffer(m_inQueueA2, 1, m_aSize * sizeof(half));            // L1->L0A
-        m_pipe->InitBuffer(m_inQueueB1, 3, m_b1N * m_matrixK * sizeof(half));  // L2->L1, 3 blocks (triple buffer)
-        m_pipe->InitBuffer(m_inQueueB2, 2, m_b2Size * sizeof(half));           // L1->L0B, 2 blocks (double buffer)
-        m_pipe->InitBuffer(m_outQueueCO1, 2, m_c1Size * sizeof(float));        // L0C->UB, 2 blocks (double buffer)
+        pipeIn->InitBuffer(m_inQueueA1, 1, aSize * sizeof(half));            // L2->L1
+        pipeIn->InitBuffer(m_inQueueA2, 1, aSize * sizeof(half));            // L1->L0A
+        pipeIn->InitBuffer(m_inQueueB1, 3, m_b1N * m_matrixK * sizeof(half));  // L2->L1, 3 blocks (triple buffer)
+        pipeIn->InitBuffer(m_inQueueB2, 2, m_b2Size * sizeof(half));           // L1->L0B, 2 blocks (double buffer)
+        pipeIn->InitBuffer(m_outQueueCO1, 2, c1Size * sizeof(float));        // L0C->UB, 2 blocks (double buffer)
         m_copyAInParams = {1,         m_matrixM, m_matrixK, static_cast<uint16_t>(m_matrixM * m_matrixK),
                            m_matrixK, m_matrixM, 1,         static_cast<uint16_t>(m_matrixM * m_matrixK)};
         m_mmadParams.m = m_matrixM;
         m_mmadParams.n = m_b2N;
         m_mmadParams.k = m_matrixK;
-        m_aggrC2CopyParams.blockCount = 1;
-        m_aggrC2CopyParams.blockLen = m_mUnitNum * m_nUnitPerB2Block;
-        m_aggrC2EnhancedParams.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
     }
     __aicore__ inline void Process() {
         CopyInA();
@@ -199,8 +184,6 @@ class KernelVectorMmadOp {
     }
 
    private:
-    AscendC::TPipe* m_pipe{};
-
     AscendC::TQue<AscendC::QuePosition::A1, 1> m_inQueueA1;
     AscendC::TQue<AscendC::QuePosition::A2, 1> m_inQueueA2;
     AscendC::TQue<AscendC::QuePosition::B1, 1> m_inQueueB1;
@@ -221,12 +204,10 @@ class KernelVectorMmadOp {
     uint16_t m_b2N = 512;
     uint16_t m_mmadUnit = 16;
 
-    uint32_t m_aSize{}, m_bSize{}, m_b1Size{}, m_b2Size{}, m_cSize{}, m_c1Size{}, m_c2Size{}, m_unitSize{};
+    uint32_t m_bSize{}, m_b1Size{}, m_b2Size{}, m_unitSize{};
     uint16_t m_mUnitNum{}, m_kUnitNum{}, m_nB2BlockNum{}, m_nUnitPerB1Block{}, m_nUnitPerB2Block{};
     uint32_t m_nB1BlockNum{};
 
     AscendC::Nd2NzParams m_copyAInParams;
     AscendC::MmadParams m_mmadParams;
-    AscendC::DataCopyParams m_aggrC2CopyParams;
-    AscendC::DataCopyEnhancedParams m_aggrC2EnhancedParams;
 };

@@ -31,16 +31,6 @@ class SafeUnorderedMap {
         m_map[key] = value;
     }
 
-    bool Erase(const K& key) {
-        std::unique_lock<std::shared_mutex> lock(m_mutex);
-        return m_map.erase(key) > 0;
-    }
-
-    size_t Size() const {
-        std::shared_lock<std::shared_mutex> lock(m_mutex);
-        return m_map.size();
-    }
-
    private:
     mutable std::shared_mutex m_mutex;
     std::unordered_map<K, V> m_map;

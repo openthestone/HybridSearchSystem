@@ -9,7 +9,7 @@
 #include "src/utils/logger.h"
 #include "src/utils/env_switch.h"
 #include "src/full_recall/core/constant_definition.h"
-#include "src/full_recall/format/posting_serializer.h"
+#include "src/full_recall/format/empty_posting.h"
 #include "src/full_recall/retrieval/device/device_common_external.h"
 
 namespace NpuRetrieval {
@@ -47,7 +47,6 @@ bool PostingFieldData::AddSegment(std::ifstream& inputStream, uint32_t segmentId
     }
     m_dictUs +=
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - dictT0).count();
-    m_tokenTotal += tokenNum;
     auto bulkT0 = std::chrono::steady_clock::now();
     if (!ReadPostings(inputStream, postingDataLength)) {
         LOG_ERROR("tokenOffset invalid");
@@ -125,13 +124,7 @@ bool PostingFieldData::ReadPostings(std::ifstream& inputStream, uint64_t dataLen
 }
 
 bool PostingFieldData::BuildZeroPosting() {
-    std::string buffer;
-    std::unordered_set<uint32_t> emptyDocIds;
-    PostingSerializer serializer{};
-    if (!serializer.Serialize(emptyDocIds, m_docNumPerSegment, m_isMatrixCodec, -1.0f, buffer)) {
-        LOG_ERROR("encode 0 posting fail");
-        return false;
-    }
+    const std::string buffer = MakeEmptyPosting(m_docNumPerSegment, m_isMatrixCodec);
     if (buffer.empty()) {
         LOG_ERROR("encode 0 posting buffer is empty");
         return false;

@@ -1,10 +1,10 @@
 /*
  * cpu_affinity.h -- the comma/semicolon flag lists that name cards (--shard_index_dirs,
- * --device_ids, --slow_cards, --card_cpus) and the per-card CPU pinning --card_cpus installs.
+ * --device_ids, --card_cpus) and the per-card CPU pinning --card_cpus installs.
  *
  * The cards do not share a NUMA node (card 0 off node4, card 1 off node2 on the 2-card box), so a
  * process-wide `taskset` is remote to at least one of them and its H2D/D2H crosses QPI.
- * Linux only; everything here is a no-op elsewhere.
+ * Targets the Linux/Ascend server used by the test scripts.
  */
 #pragma once
 

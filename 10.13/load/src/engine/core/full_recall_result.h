@@ -1,8 +1,6 @@
 #pragma once
 #include <cstdint>
 #include <vector>
-#include <atomic>
-#include <memory>
 
 namespace NpuRetrieval {
 
@@ -23,8 +21,6 @@ struct GmBlock {
     GmPoolName poolName;
     char* data;     // pointer to the actual device memory
     uint32_t size;  // size of the chunk in bytes
-    // aggregator read-count; when it reaches 0 all data has been consumed
-    std::shared_ptr<std::atomic<uint32_t>> readCount = nullptr;
 };
 
 struct ScoreWithIndex {
@@ -36,16 +32,7 @@ struct ScoreWithIndex {
 };
 
 struct FullRecallResult {
-    // true = mode 1 (multi-shard search); false = mode 2 (single-shard index).
-    bool isMultiShard;
-    // Two response modes (saves one extra pass for performance):
-    // mode 1 (multi-shard): results live in scoreWithIndexes, ready to sort after merging shards.
+    // Every load scheduler consumes sorted shard candidates and merges the group on the host.
     std::vector<ScoreWithIndex> scoreWithIndexes;
-    // mode 2 (single-shard): results live in scores + docIds; scoreWithIndexes is scratch only.
-    std::vector<float> scores;
-    std::vector<int64_t> docIds;
-
-    uint32_t scoreResultIndex = 0;
-    std::shared_ptr<GmBlock> resultChunk = nullptr;
 };
 }  // namespace NpuRetrieval

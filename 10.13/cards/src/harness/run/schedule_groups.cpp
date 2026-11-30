@@ -25,6 +25,8 @@ bool RunShardGroups(RunContext& rc) {
     // corpus split gsize ways -- the same dirs repeated per group, as run.sh's replication does.
     const uint32_t gsize = static_cast<uint32_t>(FLAGS_shard_group_size);
     const uint32_t nGroups = rc.nShards / gsize;
+    std::vector<uint64_t> groupQueries(nGroups, 0), groupBatches(nGroups, 0);
+    std::vector<double> groupElapsedMs(nGroups, 0.0);
     const bool groupPipeline = FLAGS_pipeline;
     std::atomic<size_t> cursor{0};
     std::atomic<bool> grpFailed{false};
@@ -57,7 +59,7 @@ bool RunShardGroups(RunContext& rc) {
             groupShardPrepare(grp, j, buf, start, end);
     };
 
-    auto groupShardLaunch = [&](uint32_t grp, uint32_t j, int buf, size_t start, size_t end) {
+    auto groupShardLaunch = [&](uint32_t grp, uint32_t j, int buf) {
         ShardSlot& k = slot[static_cast<size_t>(grp) * 2 + buf][j];
         const uint32_t s = grp * gsize + j;
         PinThreadToCard(s);
@@ -69,7 +71,7 @@ bool RunShardGroups(RunContext& rc) {
             return;
         }
         auto shardT0 = std::chrono::steady_clock::now();
-        k.ok = k.searcher->BatchSearchDevice(FLAGS_vec_field, /*isMultiShard=*/true, k.deviceResults) ? 1 : 0;
+        k.ok = k.searcher->BatchSearchDevice(FLAGS_vec_field, k.deviceResults) ? 1 : 0;
         rc.ApplyFluctuation(
             rc.shardDevices[s],
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - shardT0).count());
@@ -85,7 +87,7 @@ bool RunShardGroups(RunContext& rc) {
     auto groupShardBody = [&](uint32_t grp, uint32_t j, int buf, size_t start, size_t end) {
         if (!groupPrefetch)
             groupShardPrepare(grp, j, buf, start, end);
-        groupShardLaunch(grp, j, buf, start, end);
+        groupShardLaunch(grp, j, buf);
     };
 
     struct GroupPool {
@@ -164,8 +166,11 @@ bool RunShardGroups(RunContext& rc) {
                         const int b = p.buf;
                         lk.unlock();
                         ShardSlot& k = slot[static_cast<size_t>(g) * 2 + b][j];
-                        if (k.ok && k.searcher)
-                            k.searcher->BatchSearchExtract(k.deviceResults, k.res, /*isMultiShard=*/true);
+                        if (k.ok && k.searcher &&
+                            !k.searcher->BatchSearchExtract(k.deviceResults, k.res, /*isMultiShard=*/true)) {
+                            k.ok = 0;
+                            grpFailed = true;
+                        }
                         lk.lock();
                         if (--p.busy == 0)
                             p.done.notify_one();
@@ -214,8 +219,11 @@ bool RunShardGroups(RunContext& rc) {
     auto groupExtract = [&](uint32_t grp, int buf, size_t start, size_t end, bool record) {
         std::vector<ShardSlot>& sv = slot[static_cast<size_t>(grp) * 2 + buf];
         auto extractOne = [&](uint32_t j) {
-            if (sv[j].ok && sv[j].searcher)
-                sv[j].searcher->BatchSearchExtract(sv[j].deviceResults, sv[j].res, /*isMultiShard=*/true);
+            if (sv[j].ok && sv[j].searcher &&
+                !sv[j].searcher->BatchSearchExtract(sv[j].deviceResults, sv[j].res, /*isMultiShard=*/true)) {
+                sv[j].ok = 0;
+                grpFailed = true;
+            }
         };
         if (extShards > 0) {
             GroupPool& p = *epool[grp];
@@ -234,7 +242,7 @@ bool RunShardGroups(RunContext& rc) {
             for (uint32_t j = 0; j < gsize; ++j)
                 extractOne(j);
         }
-        if (!record)
+        if (grpFailed || !record)
             return;
         std::vector<size_t> pos(gsize), lim(gsize);
         for (size_t q = start; q < end; ++q) {
@@ -266,6 +274,8 @@ bool RunShardGroups(RunContext& rc) {
                 pos[best]++;
             }
         }
+        groupQueries[grp] += end - start;
+        ++groupBatches[grp];
     };
 
     auto groupWorker = [&](uint32_t grp, bool record) {
@@ -278,6 +288,8 @@ bool RunShardGroups(RunContext& rc) {
         // difference between the two grouped runs.
         size_t staticChunk = grp;
         auto nextChunk = [&](size_t& outStart) -> bool {
+            if (grpFailed)
+                return false;
             size_t st;
             if (FLAGS_static_assign) {
                 st = staticChunk * rc.bs;
@@ -399,15 +411,21 @@ bool RunShardGroups(RunContext& rc) {
         for (uint32_t g = 0; g < nGroups; ++g)
             wu.emplace_back([&, g] {
                 PinThreadToCards(static_cast<size_t>(g) * gsize, gsize);
-                for (int w = 0; w < FLAGS_warmup; ++w) {
+                for (int w = 0; w < FLAGS_warmup && !grpFailed; ++w) {
                     if (groupPrefetch)  // groupShardBody skips the build in that mode
                         groupPrepare(g, 0, 0, std::min<size_t>(rc.nq, rc.bs));
                     groupDevice(g, 0, 0, std::min<size_t>(rc.nq, rc.bs));
+                    if (grpFailed)
+                        return;
                     groupExtract(g, 0, 0, std::min<size_t>(rc.nq, rc.bs), /*record=*/false);
                 }
             });
         for (auto& t : wu)
             t.join();
+        if (grpFailed) {
+            LOG_ERROR("shard-group warmup failed");
+            return false;
+        }
     }
     std::printf("[Groups] %u group(s) x %u shard(s)%s | fan-out: %s | extract: %s | build: %s | dispatch: %s\n",
                 nGroups, gsize, groupPipeline ? " | pipelined" : "",
@@ -418,13 +436,24 @@ bool RunShardGroups(RunContext& rc) {
     std::vector<std::thread> workers;
     workers.reserve(nGroups);
     for (uint32_t g = 0; g < nGroups; ++g)
-        workers.emplace_back(groupWorker, g, /*record=*/true);
+        workers.emplace_back([&, g] {
+            groupWorker(g, /*record=*/true);
+            groupElapsedMs[g] =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grp_t0).count();
+        });
     for (auto& t : workers)
         t.join();
-    rc.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grp_t0).count();
+    const auto groupEnd = std::chrono::steady_clock::now();
+    rc.wallMs = std::chrono::duration<double, std::milli>(groupEnd - grp_t0).count();
+    rc.RecordQueryWindow(grp_t0, groupEnd);
     if (grpFailed) {
         LOG_ERROR("shard-group search failed");
         return false;
+    }
+    for (uint32_t g = 0; g < nGroups; ++g) {
+        std::printf("[Dispatch] group=%u queries=%llu batches=%llu elapsed_ms=%.3f\n", g,
+                    static_cast<unsigned long long>(groupQueries[g]), static_cast<unsigned long long>(groupBatches[g]),
+                    groupElapsedMs[g]);
     }
     for (size_t n = 0; n < numBatches; ++n) {
         const size_t start = n * rc.bs, end = std::min(rc.nq, start + rc.bs);

@@ -26,12 +26,14 @@ struct FilterSet {
     }
 };
 
-// Parses every line of `path`. When the file holds exactly numQueries expressions they are used
-// one-to-one; otherwise each query draws one at random from `seed`.
-bool LoadFilters(const std::string& path, size_t numQueries, uint64_t seed, FilterSet& fs);
+// One expression per source query stays aligned when running a prefix or cycling queries.
+// A differently sized explicit filter bank is assigned using the supplied seed.
+bool LoadFilters(const std::string& path, size_t numQueries, uint64_t seed, FilterSet& fs,
+                 size_t sourceQueryCount = 0);
 
-// One positive integer per line, exactly numQueries of them.
-bool LoadTopKFile(const std::string& path, size_t numQueries, std::vector<uint32_t>& topks);
+// Reads positive integers, taking a prefix or cycling a complete source-query list.
+bool LoadTopKFile(const std::string& path, size_t numQueries, std::vector<uint32_t>& topks,
+                  size_t sourceQueryCount = 0);
 
 // Builds the engine tree for one AST. The nodes are owned by `owned`, which must outlive the
 // returned pointer; a null `n` yields an empty AND, i.e. match-all.

@@ -13,8 +13,7 @@ struct ScorerLaunch {
     uint8_t* queryInDevice{nullptr};
     // Set when queryInDevice came from SCORER_QUERY_POOL; Sync hands it back instead of freeing.
     GmBlock queryChunk{GmPoolName::SCORER_QUERY_POOL, nullptr, 0};
-    // false when there is nothing to wait for -- launch failed and cleaned up after itself, or this
-    // is an ASCENDC_CPU_DEBUG build where the kernel runs synchronously.
+    // False when launch failed and already released its resources.
     bool launched{false};
 };
 

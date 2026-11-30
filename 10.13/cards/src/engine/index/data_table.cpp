@@ -20,10 +20,7 @@ inline long long MsSince(const LoadClock::time_point& t0) {
 }  // namespace
 
 bool DataTable::ResolveDataDir(const std::string& dataDir, std::string& realDataDir) {
-    if (!GetRealFilePath(dataDir, realDataDir)) {
-        LOG_ERROR("GetRealFilePath check failed.");
-        return false;
-    }
+    GetRealFilePath(dataDir, realDataDir);
     std::error_code ec;
     if (!std::filesystem::exists(realDataDir, ec)) {
         LOG_ERROR("input path not exists. file path:" << realDataDir);

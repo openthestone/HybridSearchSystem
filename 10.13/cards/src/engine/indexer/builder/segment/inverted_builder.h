@@ -24,11 +24,10 @@ class InvertedBuilder {
                           std::string& invertedFilePath);
     bool ResolveOutputPath(const std::string& name, uint32_t segmentid, const std::string& outputDir,
                            std::string& outputInvertedFilePath);
-    bool BuildField(const std::string& fieldName, uint32_t segIdx,
+    bool BuildField(const std::string& fieldName,
                     const std::unordered_map<uint64_t, uint32_t>& gdocid2ldocid,
                     const Building::SectionInvertedInfo& invertedInfo, const std::string& outputDir);
     bool ConsumeDoc(const std::string& byteDataBuffer, uint32_t ldocid, TokenPostings& tokenMap);
-    bool ConsumeDoc(const uint8_t* data, size_t dataSize, uint32_t ldocid, TokenPostings& tokenMap);
     bool EncodeInverted(TokenPostings& tokenMap, const Building::SectionInvertedInfo& invertedInfo, uint32_t docNum,
                         std::ofstream& outputFile);
     bool WriteTokenDict(TokenPostings& tokenMap, std::vector<uint32_t>& tokenOffsetVec,

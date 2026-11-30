@@ -83,12 +83,16 @@ bool RunRoundRobin(RunContext& rc) {
             wu.emplace_back([&, c] {
                 PinThreadToCard(c);
                 aclrtSetDevice(rc.shardDevices[c]);
-                for (int w = 0; w < FLAGS_warmup; ++w)
+                for (int w = 0; w < FLAGS_warmup && !rrFailed; ++w)
                     rrChunk(c, 0, std::min<size_t>(rc.nq, rc.bs), /*record=*/false,
                             std::chrono::steady_clock::now());  // unused: record=false
             });
         for (auto& t : wu)
             t.join();
+        if (rrFailed) {
+            LOG_ERROR("round-robin warmup failed");
+            return false;
+        }
     }
     auto rr_t0 = std::chrono::steady_clock::now();
     rc.paceT0 = rr_t0;
@@ -98,7 +102,9 @@ bool RunRoundRobin(RunContext& rc) {
         workers.emplace_back(rrWorker, c, /*record=*/true);
     for (auto& t : workers)
         t.join();
-    rc.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rr_t0).count();
+    const auto rrEnd = std::chrono::steady_clock::now();
+    rc.wallMs = std::chrono::duration<double, std::milli>(rrEnd - rr_t0).count();
+    rc.RecordQueryWindow(rr_t0, rrEnd);
     if (rrFailed) {
         LOG_ERROR("round-robin search failed");
         return false;

@@ -1,6 +1,6 @@
 /*
  * filter_stats.h -- TextFilter's instrumentation: everything that only runs when an NPUR_*_STATS
- * switch asks for it, plus the two debug dumps. None of it is on the query path with the switches
+ * switch asks for it. None of it is on the query path with the switches
  * off, and all of it used to sit inline in text_filter.cpp.
  *
  * The switches and what they cost:

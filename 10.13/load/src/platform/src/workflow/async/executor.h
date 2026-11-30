@@ -4,7 +4,7 @@
  * `engine/` uses this as a task-parallel primitive on the search path:
  *
  *     m_executor = CreateExecutor();
- *     auto ctx = m_executor->CreateExecuteContext(logContext);   // LogContext&
+ *     auto ctx = m_executor->CreateExecuteContext();
  *     ctx->AddTask([...]() -> ErrorCode::ResultType { ... });    // score
  *     ctx->AddTask([...]() -> ErrorCode::ResultType { ... });    // filter
  *     ctx->Wait([&](ErrorCode::ResultType r){ ... });            // join
@@ -49,12 +49,6 @@ inline bool ProgressEnabled() {
     static bool on = [] { return npur_env::OnByDefaultNumeric("NPUR_PROGRESS"); }();
     return on;
 }
-
-// Opaque logging/trace context threaded through the real executor. Unused here.
-class LogContext {
-   public:
-    LogContext() = default;
-};
 
 class ExecuteContext {
    public:
@@ -164,7 +158,7 @@ class ExecuteContext {
 
 class Executor {
    public:
-    std::shared_ptr<ExecuteContext> CreateExecuteContext(LogContext& /*logContext*/) {
+    std::shared_ptr<ExecuteContext> CreateExecuteContext() {
         return std::make_shared<ExecuteContext>();
     }
 };
@@ -175,10 +169,3 @@ inline std::shared_ptr<Executor> CreateExecutor() {
 
 }  // namespace NpuRetrieval
 
-// The real Executor is built on bthread (brpc); builder_impl.cpp calls
-// bthread_setconcurrency() and relies on it being visible transitively through
-// this header. With the synchronous stub there is no bthread runtime, so this
-// is a no-op that reports success.
-inline int bthread_setconcurrency(int /*num*/) {
-    return 0;
-}

@@ -1,31 +1,22 @@
 #include "full_recall_searcher.h"
 #include <cstdlib>
 #include <string>
-#include <thread>
 #include "acl/acl.h"
 #include "src/utils/env_switch.h"
 #include "src/utils/logger.h"
 #include "src/full_recall/core/constant_definition.h"
 #include "src/full_recall/core/log_definition.h"
 #include "full_recall/core/number/trans_number.h"
-#include "configuration/develop_configuration.h"
 #include "src/utils/performance_recorder.h"
 #include "full_recall/retrieval/searcher/runtime/gm_memory_manager.h"
 
 namespace NpuRetrieval {
 
-// NPUR_PARALLEL_SCORE_FILTER=1: scorer (Cube) and text filter (Vector) on two host threads, so
-// they co-reside. Off by default: p50 2.66 -> 2.40ms but p99 3.82 -> 6.83ms.
-static bool ParallelScoreFilterEnabled() {
-    static const bool enabled = npur_env::OnExact("NPUR_PARALLEL_SCORE_FILTER");
-    return enabled;
-}
-
 // NPUR_OVERLAP_POSTEXPR (default 1): hide the filter's postfix-expression build inside the scorer
-// kernel's window. Ignored when NPUR_PARALLEL_SCORE_FILTER=1.
+// kernel's window.
 //   1  the build runs inside the scorer kernel's execution window.
 //   2  same calls in the same order, Sync right after the launch (control arm).
-//   0  pre-overlap baseline: both tasks through the executor.
+//   0  sequential scoring/filter baseline.
 static int OverlapPostExprMode() {
     static const int mode = []() {
         const char* v = std::getenv("NPUR_OVERLAP_POSTEXPR");
@@ -104,305 +95,6 @@ void FullRecallSearcher::AddQuery(QueryNode* queryTrees, const std::vector<float
     m_dimension = queryVectors.size();
 }
 
-bool FullRecallSearcher::BatchSearch(std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults,
-                                     const std::string& vectorFieldName, bool isMultiShard) {
-    RecordGuard guard{"BatchSearch"};
-    LOG_DEBUG("FullRecallSearcher BatchSearch start");
-    if (m_dataTable == nullptr) {
-        LOG_ERROR("m_dataTable is nullptr, vectorFieldName" << vectorFieldName);
-        return false;
-    }
-    uint32_t docNumPerSegment = m_dataTable->GetDocNumPerSegment();
-    uint32_t segmentsNum = m_dataTable->GetSegmentNum();
-
-    GmBlock resultChunk{};        // holds the scoring / aggregation result
-    GmBlock filterResultChunk{};  // holds the filter (targeting) result
-    auto ret = aclrtSetDevice(m_deviceId);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-        return false;
-    }
-    // The offline bitset unit is uint16, so this is always divisible by 8 (checked at load).
-    uint32_t allResultsByteSize =
-        segmentsNum * docNumPerSegment / 8 * m_queries.size();  // all filter results for the batch
-    GmMemoryManager::GetByDeviceId(m_deviceId)
-        ->AllocateBlock(GmPoolName::TEXT_FILTER_RESULT_POOL, allResultsByteSize, filterResultChunk);
-    uint8_t* filterResultInDevice = reinterpret_cast<uint8_t*>(filterResultChunk.data);
-    if (filterResultInDevice == nullptr) {
-        LOG_ERROR("GmMemoryManager allocate failed.");
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return false;
-    }
-
-    std::shared_ptr<LogContext> logContext = std::make_shared<LogContext>();
-    auto asyncContext = m_executor->CreateExecuteContext(*logContext);
-
-    auto scoreTask = [this, &resultChunk, &vectorFieldName]() -> ErrorCode::ResultType {
-        auto ret = aclrtSetDevice(m_deviceId);
-        if (ret != ACL_SUCCESS) {
-            LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-            return ErrorCode::ResultType::FAIL;
-        }
-        if (!m_vectorScorerMmad.BatchCompute(m_queryVectors, m_dimension, vectorFieldName, resultChunk)) {
-            LOG_ERROR("m_vectorScorerMmad.BatchCompute failed.");
-            CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-            return ErrorCode::ResultType::FAIL;
-        }
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return ErrorCode::ResultType::SUCCESS;
-    };
-
-    auto filterTask = [this, &filterResultInDevice]() -> ErrorCode::ResultType {
-        auto ret = aclrtSetDevice(m_deviceId);
-        if (ret != ACL_SUCCESS) {
-            LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-            return ErrorCode::ResultType::FAIL;
-        }
-        if (!m_textFilter.BatchCompute(m_queries, filterResultInDevice)) {
-            LOG_ERROR("textFilter.BatchCompute failed.");
-            CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-            return ErrorCode::ResultType::FAIL;
-        }
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return ErrorCode::ResultType::SUCCESS;
-    };
-
-    bool isSuccess = true;
-    if (ParallelScoreFilterEnabled()) {
-        ErrorCode::ResultType scoreRet = ErrorCode::ResultType::FAIL;
-        std::thread scoreThread([&scoreRet, &scoreTask]() { scoreRet = scoreTask(); });
-        ErrorCode::ResultType filterRet = filterTask();
-        scoreThread.join();
-        if (scoreRet != ErrorCode::ResultType::SUCCESS || filterRet != ErrorCode::ResultType::SUCCESS) {
-            isSuccess = false;
-        }
-    } else if (OverlapPostExprMode() != 0) {
-        const bool overlap = OverlapPostExprMode() == 1;
-        const bool overlapPosting = overlap && OverlapPostingMode();
-        ScorerLaunch launch;
-        std::vector<FilterExpr> exprs;
-        isSuccess =
-            m_vectorScorerMmad.BatchComputeLaunch(m_queryVectors, m_dimension, vectorFieldName, resultChunk, launch);
-        if (!isSuccess) {
-            LOG_ERROR("m_vectorScorerMmad.BatchComputeLaunch failed.");
-        } else if (overlap && !m_textFilter.BatchPrepareExpr(m_queries, exprs)) {
-            LOG_ERROR("m_textFilter.BatchPrepareExpr failed.");
-            isSuccess = false;
-        } else if (overlapPosting && !m_textFilter.BatchPreparePostings(exprs)) {
-            LOG_ERROR("m_textFilter.BatchPreparePostings failed.");
-            isSuccess = false;
-        }
-        // Sync even when the build failed: skipping it would free resultChunk out from under a
-        // kernel still writing it.
-        if (!m_vectorScorerMmad.BatchComputeSync(launch)) {
-            LOG_ERROR("m_vectorScorerMmad.BatchComputeSync failed.");
-            isSuccess = false;
-        }
-        if (isSuccess && !overlap && !m_textFilter.BatchPrepareExpr(m_queries, exprs)) {
-            LOG_ERROR("m_textFilter.BatchPrepareExpr failed.");
-            isSuccess = false;
-        }
-        if (isSuccess && !m_textFilter.BatchCompute(m_queries, filterResultInDevice, &exprs)) {
-            LOG_ERROR("textFilter.BatchCompute failed.");
-            isSuccess = false;
-        }
-        if (overlapPosting) {
-            m_textFilter.FreePreparedPostings(exprs);
-        }
-    } else {
-        asyncContext->AddTask(scoreTask);
-        asyncContext->AddTask(filterTask);
-        asyncContext->Wait([&isSuccess](ErrorCode::ResultType ret) {
-            if (ret != ErrorCode::ResultType::SUCCESS) {
-                isSuccess = false;
-            }
-        });
-    }
-    if (isSuccess) {
-        uint8_t* resultInDevice = reinterpret_cast<uint8_t*>(resultChunk.data);  // scoring / aggregation result
-        isSuccess = RunAggregation(filterResultInDevice, resultInDevice, fullRecallResults, isMultiShard);
-    } else {
-        LOG_ERROR("score and filter fail, please check");
-    }
-    GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(resultChunk);
-    GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(filterResultChunk);
-    CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-    return isSuccess;
-}
-
-bool FullRecallSearcher::OneFilter(GmBlock& filterResultChunk) {
-    RecordGuard guard{"FullRecallSearcher OneFilter"};
-    if (m_dataTable == nullptr) {
-        LOG_ERROR("m_dataTable is nullptr, deviceId is:" << m_deviceId);
-        return false;
-    }
-    if (m_queries.size() != 1) {
-        LOG_ERROR("m_queries size is not 1, deviceId is:" << m_deviceId);
-        return false;
-    }
-    auto ret = aclrtSetDevice(m_deviceId);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-        return false;
-    }
-    uint32_t docNumPerSegment = m_dataTable->GetDocNumPerSegment();
-    uint32_t segmentsNum = m_dataTable->GetSegmentNum();
-    // The offline bitset unit is uint16, so this is always divisible by 8 (checked at load).
-    uint32_t resultsByteSize = segmentsNum * docNumPerSegment / 8;  // 8 bits per byte
-    GmMemoryManager::GetByDeviceId(m_deviceId)
-        ->AllocateBlock(GmPoolName::TEXT_FILTER_RESULT_POOL, resultsByteSize, filterResultChunk);
-    uint8_t* filterResultInDevice = reinterpret_cast<uint8_t*>(filterResultChunk.data);
-    if (filterResultInDevice == nullptr) {
-        LOG_ERROR("GmMemoryManager allocate failed.");
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return false;
-    }
-    if (!m_textFilter.Compute(m_queries[0], filterResultInDevice, resultsByteSize)) {
-        LOG_ERROR("textFilter.BatchCompute failed.");
-        GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(filterResultChunk);
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return false;
-    }
-    CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-    return true;
-}
-
-bool FullRecallSearcher::BatchScore(const std::string& vectorFieldName, GmBlock& resultChunk) {
-    RecordGuard guard{"FullRecallSearcher BatchScore"};
-    if (m_dataTable == nullptr) {
-        LOG_ERROR("m_dataTable is nullptr, vectorFieldName" << vectorFieldName);
-        return false;
-    }
-    auto ret = aclrtSetDevice(m_deviceId);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-        return false;
-    }
-    if (!m_vectorScorerMmad.BatchCompute(m_queryVectors, m_dimension, vectorFieldName, resultChunk)) {
-        LOG_ERROR("m_vectorScorerMmad.BatchCompute failed. m_deviceId=" << m_deviceId);
-        GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(resultChunk);
-        CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-        return false;
-    }
-    CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-    return true;
-}
-
-bool FullRecallSearcher::OneAggregator(GmBlock& resultChunk, GmBlock& filterResultChunk, uint32_t resultInDeviceOffset,
-                                       bool isMultiShard,
-                                       std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults) {
-    RecordGuard guard{"FullRecallSearcher OneAggregator"};
-    if (m_dataTable == nullptr) {
-        LOG_ERROR("m_dataTable is nullptr, deviceId is:" << m_deviceId);
-        return false;
-    }
-    auto ret = aclrtSetDevice(m_deviceId);
-    if (ret != ACL_SUCCESS) {
-        LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-        return false;
-    }
-    uint8_t* filterResultInDevice = reinterpret_cast<uint8_t*>(filterResultChunk.data);
-    uint8_t* resultInDevice = reinterpret_cast<uint8_t*>(resultChunk.data);  // scoring / aggregation result
-
-    uint32_t docNum = m_dataTable->GetDocNum();
-    uint32_t docAllByteSize = docNum * sizeof(float);
-    uint32_t vectorResultOffsetOne = m_dataTable->GetScoreExtendDocNum() * sizeof(float);
-    uint8_t* resultInDeviceNew = resultInDevice + resultInDeviceOffset * vectorResultOffsetOne;
-
-    std::shared_ptr<FullRecallResult> result = std::make_shared<FullRecallResult>();
-    result->isMultiShard = isMultiShard;
-    ResultAggregator resultAggregator{};
-    resultAggregator.SetDocIdMapping(m_docIdMapping);
-    resultAggregator.SetTopK(m_topKs[0]);  // reaching here guarantees the array is non-empty
-    resultAggregator.SetDeviceId(m_deviceId);
-    bool isSuccess = resultAggregator.AggrAndTopK(filterResultInDevice, resultInDeviceNew, docAllByteSize,
-                                                  m_docLocationInDevice, result);
-    if (isSuccess) {
-        fullRecallResults.emplace_back(result);
-    }
-    if (resultChunk.readCount == nullptr) {
-        LOG_ERROR("resultChunk.readCount is nullptr");
-    } else {
-        if (resultChunk.readCount->fetch_sub(1) == 1) {  // fetch_sub returns the previous value
-            GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(resultChunk);
-        }
-    }
-
-    GmMemoryManager::GetByDeviceId(m_deviceId)->FreeBlock(filterResultChunk);
-    CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-    return true;
-}
-
-bool FullRecallSearcher::RunAggregation(uint8_t* filterResultInDevice, uint8_t* resultInDevice,
-                                        std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults,
-                                        bool isMultiShard) {
-    RecordGuard guard{"Aggregator all"};
-    uint32_t docNum = m_dataTable->GetDocNum();
-    uint32_t segmentsNum = m_dataTable->GetSegmentNum();
-    uint32_t vectorResultOffsetOne = m_dataTable->GetScoreExtendDocNum() * sizeof(float);
-    uint32_t docAllByteSize = docNum * sizeof(float);
-    uint32_t resultInDeviceOffset = 0;
-    uint32_t filterResultInDeviceByteOffset = 0;
-    uint32_t filterResultInDeviceByteSize = segmentsNum * (m_dataTable->GetSegmentByteSize());
-    std::shared_ptr<LogContext> logContext = std::make_shared<LogContext>();
-    auto asyncAggregator = m_executor->CreateExecuteContext(*logContext);
-    fullRecallResults.resize(m_topKs.size());
-    uint32_t index = 0;
-    for (uint32_t topK : m_topKs) {
-        if (m_queries[index] == nullptr) {
-            LOG_ERROR("m_queries[index] is nullptr.");
-            std::vector<uint64_t> resultId;
-            std::vector<float> resultScore;
-            fullRecallResults[index] = std::make_shared<FullRecallResult>();
-            index++;
-            continue;
-        }
-        uint8_t* filterResultInDeviceNew = filterResultInDevice + filterResultInDeviceByteOffset;
-        uint8_t* resultInDeviceNew = resultInDevice + resultInDeviceOffset;
-        auto aggTask = [this, topK, filterResultInDeviceNew, resultInDeviceNew, docAllByteSize, &fullRecallResults,
-                        index, isMultiShard]() -> ErrorCode::ResultType {
-            auto ret = aclrtSetDevice(m_deviceId);
-            if (ret != ACL_SUCCESS) {
-                LOG_ERROR("aclrtSetDevice fail, deviceId is:" << m_deviceId << " error code is:" << ret);
-                return ErrorCode::ResultType::FAIL;
-            }
-            std::shared_ptr<FullRecallResult> result = std::make_shared<FullRecallResult>();
-            result->isMultiShard = isMultiShard;
-            ResultAggregator resultAggregator{};
-            resultAggregator.SetDocIdMapping(m_docIdMapping);
-            resultAggregator.SetTopK(topK);
-            resultAggregator.SetDeviceId(m_deviceId);
-            if (!resultAggregator.AggrAndTopK(filterResultInDeviceNew, resultInDeviceNew, docAllByteSize,
-                                              m_docLocationInDevice, result)) {
-                LOG_ERROR("AggrAndTopK failed.");
-                CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-                return ErrorCode::ResultType::FAIL;
-            }
-            fullRecallResults[index] = result;
-            CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
-            return ErrorCode::ResultType::SUCCESS;
-        };
-        asyncAggregator->AddTask(aggTask);
-        resultInDeviceOffset += vectorResultOffsetOne;
-        filterResultInDeviceByteOffset += filterResultInDeviceByteSize;
-        LOG_DEBUG("index:" << index << " resultInDeviceOffset=" << resultInDeviceOffset
-                           << " filterResultInDeviceByteOffset=" << filterResultInDeviceByteOffset);
-        index++;
-    }
-    bool isSuccessAggregator = true;
-    asyncAggregator->Wait([&isSuccessAggregator](ErrorCode::ResultType ret) {
-        if (ret != ErrorCode::ResultType::SUCCESS) {
-            isSuccessAggregator = false;
-        }
-    });
-    if (isSuccessAggregator) {
-        LOG_DEBUG("Aggregator and topK success.");
-    } else {
-        LOG_ERROR("Aggregator and topK fail, please check");
-    }
-    return isSuccessAggregator;
-}
-
 bool FullRecallSearcher::RunAggregationDevice(uint8_t* filterResultInDevice, uint8_t* resultInDevice,
                                               std::vector<AggrDeviceResult>& deviceResults, aclrtStream sharedStream,
                                               bool* sharedStreamSynced) {
@@ -427,7 +119,6 @@ bool FullRecallSearcher::RunAggregationDevice(uint8_t* filterResultInDevice, uin
             filterResultInDeviceByteOffset += filterResultInDeviceByteSize;
         }
         ResultAggregator batchAggregator{};
-        batchAggregator.SetDocIdMapping(m_docIdMapping);
         batchAggregator.SetDeviceId(m_deviceId);
         return batchAggregator.AggrAndTopKDeviceBatch(filterResults, docScores, docAllByteSize, m_docLocationInDevice,
                                                       m_topKs, deviceResults, sharedStream, sharedStreamSynced);
@@ -442,8 +133,7 @@ bool FullRecallSearcher::RunAggregationDevice(uint8_t* filterResultInDevice, uin
             *sharedStreamSynced = true;
         }
     }
-    std::shared_ptr<LogContext> logContext = std::make_shared<LogContext>();
-    auto asyncAggregator = m_executor->CreateExecuteContext(*logContext);
+    auto asyncAggregator = m_executor->CreateExecuteContext();
     deviceResults.assign(m_topKs.size(), AggrDeviceResult{});
     uint32_t index = 0;
     for (uint32_t topK : m_topKs) {
@@ -461,7 +151,6 @@ bool FullRecallSearcher::RunAggregationDevice(uint8_t* filterResultInDevice, uin
                 return ErrorCode::ResultType::FAIL;
             }
             ResultAggregator resultAggregator{};
-            resultAggregator.SetDocIdMapping(m_docIdMapping);
             resultAggregator.SetTopK(topK);
             resultAggregator.SetDeviceId(m_deviceId);
             if (!resultAggregator.AggrAndTopKDevice(filterResultInDeviceNew, resultInDeviceNew, docAllByteSize,
@@ -487,16 +176,13 @@ bool FullRecallSearcher::RunAggregationDevice(uint8_t* filterResultInDevice, uin
 }
 
 bool FullRecallSearcher::RunAggregationExtract(std::vector<AggrDeviceResult>& deviceResults,
-                                               std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults,
-                                               bool isMultiShard) {
+                                               std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults) {
     RecordGuard guard{"Aggregator extract"};
-    std::shared_ptr<LogContext> logContext = std::make_shared<LogContext>();
-    auto asyncExtract = m_executor->CreateExecuteContext(*logContext);
+    auto asyncExtract = m_executor->CreateExecuteContext();
     fullRecallResults.assign(m_topKs.size(), nullptr);
     uint32_t index = 0;
     for (uint32_t topK : m_topKs) {
         auto result = std::make_shared<FullRecallResult>();
-        result->isMultiShard = isMultiShard;
         fullRecallResults[index] = result;
         if (m_queries[index] == nullptr || index >= deviceResults.size() || deviceResults[index].empty) {
             index++;
@@ -529,10 +215,9 @@ bool FullRecallSearcher::RunAggregationExtract(std::vector<AggrDeviceResult>& de
     return ok;
 }
 
-bool FullRecallSearcher::BatchSearchDevice(const std::string& vectorFieldName, bool isMultiShard,
+bool FullRecallSearcher::BatchSearchDevice(const std::string& vectorFieldName,
                                            std::vector<AggrDeviceResult>& deviceResults) {
     RecordGuard guard{"BatchSearchDevice"};
-    (void)isMultiShard;  // isMultiShard is applied in Extract (result flag); Device stages raw top-K
     if (m_dataTable == nullptr) {
         LOG_ERROR("m_dataTable is nullptr, vectorFieldName" << vectorFieldName);
         return false;
@@ -555,7 +240,6 @@ bool FullRecallSearcher::BatchSearchDevice(const std::string& vectorFieldName, b
         CHECK_ACL_ONLY_LOG(aclrtResetDevice(m_deviceId));
         return false;
     }
-    // ParallelScoreFilterEnabled() is deliberately NOT replicated here: it spawns a thread per batch.
     bool ok = true;
     // Under NPUR_SHARE_FILTER_STREAM the filter batch outlives this branch, so its state and the
     // posting tables its kernels read have to as well.
@@ -674,9 +358,8 @@ bool FullRecallSearcher::BatchSearchDevice(const std::string& vectorFieldName, b
 }
 
 bool FullRecallSearcher::BatchSearchExtract(std::vector<AggrDeviceResult>& deviceResults,
-                                            std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults,
-                                            bool isMultiShard) {
+                                            std::vector<std::shared_ptr<FullRecallResult>>& fullRecallResults) {
     RecordGuard guard{"BatchSearchExtract"};
-    return RunAggregationExtract(deviceResults, fullRecallResults, isMultiShard);
+    return RunAggregationExtract(deviceResults, fullRecallResults);
 }
 }  // namespace NpuRetrieval

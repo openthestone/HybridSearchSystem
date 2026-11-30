@@ -26,9 +26,7 @@ class VectorBuilder {
                               uint32_t dimSplitNum, std::ofstream& vecOutputFile);
     bool ConsumeDoc(GlobalDocID gdocid, uint32_t ldocid, const std::string& byteDataBuffer, uint16_t dimension,
                     uint32_t dimSplitNum, std::ofstream& vecOutputFile);
-    bool ConsumeDoc(GlobalDocID gdocid, uint32_t ldocid, const uint8_t* data, size_t dataSize, uint16_t dimension,
-                    uint32_t dimSplitNum, std::ofstream& vecOutputFile);
-    bool BuildVectorField(const std::string& fieldName, uint32_t segIdx, uint16_t dimension,
+    bool BuildVectorField(const std::string& fieldName, uint16_t dimension,
                           const std::unordered_map<uint64_t, uint32_t>& gdocid2ldocid,
                           const std::string& realOutputDir);
     uint8_t m_version = 0;
